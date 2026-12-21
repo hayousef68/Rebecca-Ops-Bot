@@ -1,0 +1,74 @@
+{
+  "telegram": {
+    "token": "PUT_YOUR_BOT_TOKEN_HERE",
+    "allowed_user_ids": [
+      123456789
+    ],
+    "admin_chat_ids": []
+  },
+  "panel": {
+    "ssh": {
+      "host": "203.0.113.10",
+      "port": 22,
+      "user": "root",
+      "password": "CHANGE_ME"
+    },
+    "mysql_bin": "mysql",
+    "database": "rebecca"
+  },
+  "servers": {
+    "de1": {
+      "label": "Foreign 1",
+      "role": "foreign",
+      "host": "203.0.113.11",
+      "port": 22,
+      "user": "root",
+      "password": "CHANGE_ME"
+    },
+    "de2": {
+      "label": "Foreign 2",
+      "role": "foreign",
+      "host": "203.0.113.12",
+      "port": 22,
+      "user": "root",
+      "password": "CHANGE_ME"
+    },
+    "ir1": {
+      "label": "Iran 1",
+      "role": "iran",
+      "host": "203.0.113.13",
+      "port": 22,
+      "user": "root",
+      "password": "CHANGE_ME",
+      "tunnel_unit": "backpack-l3-iran-6547",
+      "tunnel_config": "/etc/backpack/l3-iran-6547.toml",
+      "pair": "de1"
+    },
+    "ir2": {
+      "label": "Iran 2",
+      "role": "iran",
+      "host": "203.0.113.14",
+      "port": 22,
+      "user": "root",
+      "password": "CHANGE_ME",
+      "tunnel_unit": "backpack-l3-iran-9163",
+      "tunnel_config": "/etc/backpack/l3-iran-9163.toml",
+      "pair": "de2"
+    }
+  },
+  "audit": {
+    "backup_dir": "/root/backups/opsbot",
+    "local_backup_dir": "./backups",
+    "stuck_op_minutes": 10,
+    "tunnel_log_lookback_minutes": 240,
+    "ignored_forward_ports": [
+      6644,
+      7790
+    ],
+    "log_lookback_hours": 24
+  },
+  "ssh": {
+    "timeout": 20,
+    "retries": 3
+  }
+}

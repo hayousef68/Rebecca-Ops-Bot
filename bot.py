@@ -1,0 +1,580 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import traceback
+from typing import Any
+
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.constants import ParseMode
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    ConversationHandler,
+    MessageHandler,
+    filters,
+)
+
+from rebecca_bot import fixer, formatting, heal, ops, wireguard
+from rebecca_bot.config import audit_settings, load_config
+from rebecca_bot.panel import PanelDB
+from rebecca_bot.ssh import SSHManager
+
+logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
+log = logging.getLogger("opsbot")
+
+WAIT_NOTE, CHOOSE_NODE, CHOOSE_PORT, WAIT_TAG, CONFIRM_WG = range(5)
+
+
+def _allowed(cfg: dict[str, Any], user_id: int) -> bool:
+    allowed = cfg["telegram"].get("allowed_user_ids") or []
+    return bool(allowed) and int(user_id) in {int(x) for x in allowed}
+
+
+def restricted(func):
+    async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        cfg = context.application.bot_data["cfg"]
+        user = update.effective_user
+        if not user or not _allowed(cfg, user.id):
+            msg = update.effective_message
+            if msg:
+                await msg.reply_text(
+                    "⛔️ دسترسی ندارید. آیدی عددی شما: "
+                    f"`{user.id if user else '?'}`\nاین آیدی را در config.json داخل allowed_user_ids قرار دهید.",
+                    parse_mode=ParseMode.MARKDOWN,
+                )
+            return
+        try:
+            return await func(update, context)
+        except Exception as exc:  # noqa: BLE001
+            log.error("handler error: %s\n%s", exc, traceback.format_exc())
+            msg = update.effective_message
+            if msg:
+                await msg.reply_text(f"❌ خطا: {formatting.esc(str(exc))[:800]}", parse_mode=ParseMode.HTML)
+
+    return wrapper
+
+
+_SHARED: dict[int, tuple[SSHManager, PanelDB]] = {}
+
+
+def _ctx(cfg: dict[str, Any]) -> tuple[SSHManager, PanelDB]:
+    key = id(cfg)
+    if key not in _SHARED:
+        ssh = ops.make_ssh(cfg)
+        panel = ops.make_panel(cfg, ssh)
+        _SHARED[key] = (ssh, panel)
+    return _SHARED[key]
+
+
+async def _send_chunks(message, text: str, **kwargs):
+    for chunk in formatting.split_text(text):
+        await message.reply_text(chunk, parse_mode=ParseMode.HTML, disable_web_page_preview=True, **kwargs)
+
+
+@restricted
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = (
+        "🤖 <b>ربات مدیریت سرور، تانل و پنل Rebecca</b>\n\n"
+        "دستورها:\n"
+        "/audit — بررسی کامل پنل، نودها، پورت‌ها، تانل و Xray\n"
+        "/errors — خطاهای واقعی لاگ‌های پنل، نود، Xray و تانل\n"
+        "/heal — شناسایی و رفع خودکار همه خطاهای شناخته‌شده\n"
+        "/status — خلاصه سریع وضعیت\n"
+        "/nodes — لیست نودهای پنل و ایجنت/Xray\n"
+        "/ports — ماتریس پورت‌های سرور خارج و تانل ایران\n"
+        "/inbounds — اینباندها و هاست‌های پنل\n"
+        "/outbounds &lt;node_id&gt; — اوتباندها و روتینگ یک نود\n"
+        "/fix — منوی رفع مشکلات (سرویس یتیم، پورت تکراری، عملیات گیرکرده، پورت تکراری تانل)\n"
+        "/wg — افزودن نوت WireGuard به‌عنوان اوتباند و روت کردن یک پورت\n"
+        "/cancel — لغو عملیات جاری\n\n"
+        "🔐 همه تغییرات با بکاپ انجام می‌شود."
+    )
+    await update.effective_message.reply_text(text, parse_mode=ParseMode.HTML)
+
+
+async def _run_report(context: ContextTypes.DEFAULT_TYPE, check_runtime: bool = True):
+    cfg = context.application.bot_data["cfg"]
+    ssh, panel = _ctx(cfg)
+    return await asyncio.to_thread(ops.get_report, cfg, ssh, panel, check_runtime)
+
+
+async def _get_cached_or_run(update: Update, context: ContextTypes.DEFAULT_TYPE, check_runtime: bool = True):
+    cfg = context.application.bot_data["cfg"]
+    key = update.effective_chat.id
+    reports = context.application.bot_data.setdefault("reports", {})
+    if key not in reports:
+        reports[key] = await _run_report(context, check_runtime)
+    return reports[key]
+
+
+@restricted
+async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = await update.effective_message.reply_text("⏳ در حال بررسی سریع...")
+    cfg = context.application.bot_data["cfg"]
+    report = await _run_report(context, check_runtime=False)
+    context.application.bot_data.setdefault("reports", {})[update.effective_chat.id] = report
+    c = report.counts()
+    lines = [
+        "📊 <b>وضعیت سریع</b>",
+        f"🔴 {c.get('critical', 0)} | 🟡 {c.get('warn', 0)} | 🔵 {c.get('info', 0)}",
+        "",
+    ]
+    for n in report.active_nodes:
+        lines.append(f"• نود {n['id']} <b>{formatting.esc(n['name'])}</b>: {n['status']}/{n['xray_status']} rev {n['applied_revision']}/{n['desired_revision']}")
+    for alias, data in report.matrix.get("iran", {}).items():
+        lines.append(f"• تونل {alias} → {data.get('pair')}: {len(data.get('listening', []))} پورت فعال")
+    await msg.edit_text("\n".join(lines), parse_mode=ParseMode.HTML)
+
+
+@restricted
+async def cmd_audit(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = await update.effective_message.reply_text("⏳ بررسی کامل در حال اجرا... (چند ثانیه)")
+    report = await _run_report(context, check_runtime=True)
+    context.application.bot_data.setdefault("reports", {})[update.effective_chat.id] = report
+    text = formatting.format_audit(report)
+    await msg.edit_text(formatting.split_text(text)[0], parse_mode=ParseMode.HTML)
+    for chunk in formatting.split_text(text)[1:]:
+        await update.effective_message.reply_text(chunk, parse_mode=ParseMode.HTML)
+    kb = InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("🩹 رفع همه خطاهای قابل رفع (heal)", callback_data="heal:ask")],
+            [InlineKeyboardButton("🔧 رفع خودکار موارد ایمن", callback_data="fix:safe")],
+            [InlineKeyboardButton("🔄 بررسی مجدد", callback_data="reaudit")],
+        ]
+    )
+    await update.effective_message.reply_text("عملیات بعدی؟", reply_markup=kb)
+
+
+@restricted
+async def cmd_errors(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = await update.effective_message.reply_text("⏳ در حال اسکن لاگ‌های پنل، نودها، Xray و تانل...")
+    report = await _run_report(context, check_runtime=False)
+    context.application.bot_data.setdefault("reports", {})[update.effective_chat.id] = report
+    text = formatting.format_errors(report.errors)
+    await msg.edit_text(formatting.split_text(text)[0], parse_mode=ParseMode.HTML)
+    for chunk in formatting.split_text(text)[1:]:
+        await update.effective_message.reply_text(chunk, parse_mode=ParseMode.HTML)
+    if report.errors:
+        kb = InlineKeyboardMarkup(
+            [
+                [InlineKeyboardButton("🩹 شناسایی و رفع خودکار", callback_data="heal:ask")],
+                [InlineKeyboardButton("🔄 اسکن مجدد", callback_data="reaudit")],
+            ]
+        )
+        await update.effective_message.reply_text("خطاهای قابل رفع خودکار را انجام بدهم؟", reply_markup=kb)
+
+
+@restricted
+async def cmd_heal(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = await update.effective_message.reply_text("⏳ در حال شناسایی خطاها و بررسی وضعیت...")
+    report = await _run_report(context, check_runtime=True)
+    context.application.bot_data.setdefault("reports", {})[update.effective_chat.id] = report
+    c = report.counts()
+    fixable = report.fixable()
+    await msg.edit_text(
+        f"🩹 <b>آماده رفع خودکار</b>\n"
+        f"🔴 بحرانی: {c.get('critical', 0)} | 🟡 هشدار: {c.get('warn', 0)}\n"
+        f"موارد قابل رفع خودکار: <b>{len(fixable)}</b>\n"
+        f"خطاهای لاگ شناسایی‌شده: <b>{len(report.errors)}</b>\n\n"
+        "ابتدا بکاپ گرفته می‌شود، کانفیگ‌ها اعتبارسنجی می‌شوند و سپس رفع انجام می‌شود. ادامه؟",
+        parse_mode=ParseMode.HTML,
+        reply_markup=InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("✅ بله، رفع کن", callback_data="heal:yes"),
+                    InlineKeyboardButton("❌ لغو", callback_data="heal:no"),
+                ]
+            ]
+        ),
+    )
+
+
+@restricted
+async def cmd_nodes(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = await update.effective_message.reply_text("⏳ ...")
+    report = await _run_report(context, check_runtime=False)
+    context.application.bot_data.setdefault("reports", {})[update.effective_chat.id] = report
+    await msg.edit_text(formatting.format_nodes(report.nodes, report.runtime), parse_mode=ParseMode.HTML)
+
+
+@restricted
+async def cmd_ports(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = await update.effective_message.reply_text("⏳ ...")
+    report = await _run_report(context, check_runtime=False)
+    cfg = context.application.bot_data["cfg"]
+    await msg.edit_text(
+        formatting.format_ports(report.matrix, audit_settings(cfg)["ignored_forward_ports"]),
+        parse_mode=ParseMode.HTML,
+    )
+
+
+@restricted
+async def cmd_inbounds(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = await update.effective_message.reply_text("⏳ ...")
+    cfg = context.application.bot_data["cfg"]
+    ssh, panel = _ctx(cfg)
+    try:
+        inbounds, hosts = await asyncio.to_thread(lambda: (panel.inbounds(), panel.hosts()))
+    except Exception as exc:  # noqa: BLE001
+        await msg.edit_text(f"❌ خطا: {formatting.esc(str(exc))}")
+        return
+    await msg.edit_text(formatting.format_inbounds(inbounds, hosts), parse_mode=ParseMode.HTML)
+
+
+@restricted
+async def cmd_outbounds(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    cfg = context.application.bot_data["cfg"]
+    args = context.args or []
+    ssh, panel = _ctx(cfg)
+    if not args or not args[0].isdigit():
+        nodes = await asyncio.to_thread(panel.active_nodes)
+        ids = ", ".join(f"{n['id']} ({n['name']})" for n in nodes)
+        await update.effective_message.reply_text(f"مثال: <code>/outbounds 19</code>\nنودهای فعال: {formatting.esc(ids)}", parse_mode=ParseMode.HTML)
+        return
+    node_id = int(args[0])
+    try:
+        cfg_node = await asyncio.to_thread(panel.node_config, node_id)
+    except Exception as exc:  # noqa: BLE001
+        await update.effective_message.reply_text(f"❌ {formatting.esc(str(exc))}", parse_mode=ParseMode.HTML)
+        return
+    await _send_chunks(update.effective_message, formatting.format_outbounds(cfg_node, node_id))
+
+
+@restricted
+async def cmd_fix(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    kb = InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("🩹 رفع کامل خطاهای شناسایی‌شده (heal)", callback_data="heal:ask")],
+            [InlineKeyboardButton("🔧 همه موارد ایمن", callback_data="fix:safe")],
+            [InlineKeyboardButton("🧹 سرویس‌های یتیم / Xray اضافه", callback_data="fix:orphans")],
+            [InlineKeyboardButton("⏳ عملیات گیرکرده نودها", callback_data="fix:stuck")],
+            [InlineKeyboardButton("🔢 حذف پورت تکراری از کانفیگ تونل", callback_data="fix:dedupe")],
+        ]
+    )
+    await update.effective_message.reply_text("کدام رفع مشکل اجرا شود؟", reply_markup=kb)
+
+
+async def _run_fix(update: Update, context: ContextTypes.DEFAULT_TYPE, kind: str):
+    cfg = context.application.bot_data["cfg"]
+    report = context.application.bot_data.get("reports", {}).get(update.effective_chat.id)
+    if report is None:
+        report = await _run_report(context, check_runtime=False)
+    ssh, panel = _ctx(cfg)
+    lines: list[str] = []
+    if kind in ("safe", "orphans"):
+        lines += await asyncio.to_thread(fixer.fix_orphan_services, cfg, ssh, report)
+    if kind in ("safe", "stuck"):
+        lines += await asyncio.to_thread(fixer.fix_stuck_operations, cfg, ssh, panel, report)
+    if kind in ("safe", "dedupe"):
+        for alias, srv in cfg["servers"].items():
+            if srv["role"] != "iran":
+                continue
+            lines += await asyncio.to_thread(fixer.dedupe_tunnel_ports, cfg, ssh, alias)
+    if not lines:
+        lines = ["ℹ️ موردی برای تغییر پیدا نشد."]
+    return lines
+
+
+@restricted
+async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    data = query.data or ""
+    cfg = context.application.bot_data["cfg"]
+
+    if data == "reaudit":
+        report = await _run_report(context, check_runtime=True)
+        context.application.bot_data.setdefault("reports", {})[update.effective_chat.id] = report
+        await _send_chunks(query.message, formatting.format_audit(report))
+        return
+
+    if data == "heal:ask":
+        await query.message.reply_text(
+            "🩹 خطاهای شناسایی‌شده بررسی و موارد قابل رفع خودکار (سرویس یتیم، پورت تکراری، عملیات گیرکرده، کانفیگ/کلید خراب Xray، ری‌استارت ایجنت) انجام می‌شود.\nادامه؟",
+            reply_markup=InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton("✅ بله، رفع کن", callback_data="heal:yes"),
+                        InlineKeyboardButton("❌ لغو", callback_data="heal:no"),
+                    ]
+                ]
+            ),
+        )
+        return
+
+    if data == "heal:no":
+        await query.message.reply_text("لغو شد.")
+        return
+
+    if data == "heal:yes":
+        await query.message.reply_text("⏳ در حال رفع خودکار... این ممکن است چند ثانیه طول بکشد.")
+        report = context.application.bot_data.get("reports", {}).get(update.effective_chat.id)
+        if report is None:
+            report = await _run_report(context, check_runtime=True)
+        ssh, panel = _ctx(cfg)
+        res = await asyncio.to_thread(heal.heal_all, cfg, ssh, panel, report)
+        after = await _run_report(context, check_runtime=True)
+        context.application.bot_data.setdefault("reports", {})[update.effective_chat.id] = after
+        text = formatting.format_heal(res, after)
+        await _send_chunks(query.message, text)
+        return
+
+    if data.startswith("fix:"):
+        kind = data.split(":", 1)[1]
+        if kind == "safe":
+            await query.message.reply_text("⏳ در حال اجرای رفع‌های ایمن...")
+            lines = await _run_fix(update, context, kind)
+            await _send_chunks(query.message, "🔧 <b>نتیجه رفع خودکار</b>\n" + "\n".join(f"• {formatting.esc(x)}" for x in lines))
+            return
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("✅ بله، انجام بده", callback_data=f"confirmfix:{kind}"),
+                    InlineKeyboardButton("❌ لغو", callback_data="cancelcb"),
+                ]
+            ]
+        )
+        await query.message.reply_text(f"اجرای «{formatting.esc(kind)}» تأیید می‌کنید؟", reply_markup=kb)
+        return
+
+    if data.startswith("confirmfix:"):
+        kind = data.split(":", 1)[1]
+        await query.message.reply_text("⏳ در حال اجرا...")
+        lines = await _run_fix(update, context, kind)
+        await _send_chunks(query.message, "🔧 <b>نتیجه</b>\n" + "\n".join(f"• {formatting.esc(x)}" for x in lines))
+        return
+
+    if data == "cancelcb":
+        await query.message.reply_text("لغو شد.")
+        return
+
+    # WireGuard callbacks are handled by ConversationHandler below.
+    return
+
+
+# ---------------- WireGuard conversation ----------------
+
+@restricted
+async def wg_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data["wg"] = {}
+    await update.effective_message.reply_text(
+        "📝 نوت WireGuard را بفرست:\n"
+        "• متن کانفیگ (شامل <code>[Interface]</code> و <code>[Peer]</code>) را پیست کن، یا\n"
+        "• فایل <code>.conf</code> را ارسال کن.\n\n"
+        "برای لغو: /cancel",
+        parse_mode=ParseMode.HTML,
+    )
+    return WAIT_NOTE
+
+
+async def _wg_receive_note(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    text = ""
+    if msg.document:
+        doc = msg.document
+        if doc.file_size and doc.file_size > 128 * 1024:
+            await msg.reply_text("❌ فایل بزرگ‌تر از ۱۲۸KB است.")
+            return WAIT_NOTE
+        try:
+            tg_file = await doc.get_file()
+            data = await tg_file.download_as_bytearray()
+            text = bytes(data).decode("utf-8", "replace")
+        except Exception as exc:  # noqa: BLE001
+            await msg.reply_text(f"❌ خطا در دریافت فایل: {formatting.esc(str(exc))}")
+            return WAIT_NOTE
+    elif msg.text:
+        text = msg.text
+    if not text.strip():
+        await msg.reply_text("❌ متن یا فایل نوت را بفرست.")
+        return WAIT_NOTE
+    try:
+        note = wireguard.parse_wireguard_note(text)
+    except wireguard.WireGuardNoteError as exc:
+        await msg.reply_text(f"❌ نوت معتبر نیست: {formatting.esc(str(exc))}\nدوباره بفرست یا /cancel", parse_mode=ParseMode.HTML)
+        return WAIT_NOTE
+
+    context.user_data["wg"] = {"note_text": text, "note": note}
+    cfg = context.application.bot_data["cfg"]
+    ssh, panel = _ctx(cfg)
+    nodes = await asyncio.to_thread(panel.active_nodes)
+    if not nodes:
+        await msg.reply_text("❌ نود فعالی در پنل نیست.")
+        return ConversationHandler.END
+    buttons = [
+        [InlineKeyboardButton(f"نود {n['id']} — {n['name']} ({n['address']})", callback_data=f"wgnode:{n['id']}")]
+        for n in nodes
+    ]
+    summary = (
+        f"✅ نوت معتبر است.\n"
+        f"• Address: <code>{formatting.esc(', '.join(note['addresses']))}</code>\n"
+        f"• Endpoint: <code>{formatting.esc(', '.join(p['endpoint'] for p in note['peers']))}</code>\n"
+        f"• MTU: {note['mtu']} | PresharedKey: {'دارد' if any('preSharedKey' in p for p in note['peers']) else 'ندارد'}\n\n"
+        "کدام نود؟"
+    )
+    await msg.reply_text(summary, parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(buttons))
+    return CHOOSE_NODE
+
+
+async def wg_choose_node(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    data = query.data or ""
+    if not data.startswith("wgnode:"):
+        return CHOOSE_NODE
+    node_id = int(data.split(":", 1)[1])
+    context.user_data.setdefault("wg", {})["node_id"] = node_id
+    cfg = context.application.bot_data["cfg"]
+    ssh, panel = _ctx(cfg)
+    try:
+        node_cfg = await asyncio.to_thread(panel.node_config, node_id)
+    except Exception as exc:  # noqa: BLE001
+        await query.message.reply_text(f"❌ {formatting.esc(str(exc))}")
+        return ConversationHandler.END
+    buttons = []
+    seen_ports: set[int] = set()
+    for inb in node_cfg.get("inbounds", []) or []:
+        p = inb.get("port")
+        if not isinstance(p, int) or p in seen_ports or inb.get("tag") == "API_INBOUND":
+            continue
+        seen_ports.add(p)
+        buttons.append([InlineKeyboardButton(f"پورت {p} → {inb.get('tag')}", callback_data=f"wgport:{p}")])
+    buttons.append([InlineKeyboardButton("فقط اوتباند (بدون تغییر روتینگ)", callback_data="wgport:none")])
+    await query.message.reply_text("کدام پورت به این اوتباند روت شود؟", reply_markup=InlineKeyboardMarkup(buttons))
+    return CHOOSE_PORT
+
+
+async def wg_choose_port(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    data = query.data or ""
+    if not data.startswith("wgport:"):
+        return CHOOSE_PORT
+    val = data.split(":", 1)[1]
+    wg_state = context.user_data.setdefault("wg", {})
+    wg_state["port"] = None if val == "none" else int(val)
+    default_tag = f"wg_{val}" if val != "none" else f"wg_node{wg_state.get('node_id')}"
+    wg_state["default_tag"] = default_tag
+    await query.message.reply_text(
+        f"نام تگ اوتباند را بفرست (مثلاً <code>{default_tag}</code>) یا کلمه <code>default</code> را ارسال کن.",
+        parse_mode=ParseMode.HTML,
+    )
+    return WAIT_TAG
+
+
+async def wg_receive_tag(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    text = (msg.text or "").strip()
+    wg_state = context.user_data.setdefault("wg", {})
+    tag = wg_state.get("default_tag", "wg_test") if text.lower() in ("default", "") else text
+    try:
+        outbound = wireguard.build_wireguard_outbound(wg_state["note"], tag)
+    except wireguard.WireGuardNoteError as exc:
+        await msg.reply_text(f"❌ تگ نامعتبر: {formatting.esc(str(exc))}\nدوباره بفرست یا /cancel")
+        return WAIT_TAG
+    wg_state["tag"] = tag
+    port = wg_state.get("port")
+    note = wg_state["note"]
+    lines = [
+        "📋 <b>خلاصه اعمال WireGuard</b>",
+        f"• نود: <b>{wg_state.get('node_id')}</b>",
+        f"• تگ: <code>{formatting.esc(tag)}</code>",
+        f"• پورت روت: {port if port is not None else 'بدون تغییر روتینگ'}",
+        f"• Address: <code>{formatting.esc(', '.join(note['addresses']))}</code>",
+        f"• Endpoint: <code>{formatting.esc(', '.join(p['endpoint'] for p in note['peers']))}</code>",
+        f"• MTU: {note['mtu']}",
+        "",
+        "⚠️ قبل از اعمال، بکاپ کانفیگ گرفته می‌شود و کانفیگ با xray -test اعتبارسنجی می‌شود.",
+    ]
+    kb = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("✅ اعمال کن", callback_data="wgconfirm:yes"),
+                InlineKeyboardButton("❌ لغو", callback_data="wgconfirm:no"),
+            ]
+        ]
+    )
+    await msg.reply_text("\n".join(lines), parse_mode=ParseMode.HTML, reply_markup=kb)
+    return CONFIRM_WG
+
+
+async def wg_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    data = query.data or ""
+    if data != "wgconfirm:yes":
+        await query.message.reply_text("لغو شد.")
+        return ConversationHandler.END
+    wg_state = context.user_data.get("wg", {})
+    await query.message.reply_text("⏳ در حال اعتبارسنجی، بکاپ و اعمال روی نود...")
+    cfg = context.application.bot_data["cfg"]
+    ssh, panel = _ctx(cfg)
+    try:
+        res = await asyncio.to_thread(
+            ops.apply_wireguard_outbound,
+            cfg,
+            ssh,
+            panel,
+            int(wg_state["node_id"]),
+            wg_state["note_text"],
+            wg_state.get("port"),
+            wg_state.get("tag"),
+        )
+    except Exception as exc:  # noqa: BLE001
+        await query.message.reply_text(f"❌ اعمال ناموفق بود:\n<code>{formatting.esc(str(exc))[:1500]}</code>", parse_mode=ParseMode.HTML)
+        return ConversationHandler.END
+    await _send_chunks(query.message, formatting.format_wg_result(res))
+    return ConversationHandler.END
+
+
+async def wg_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.pop("wg", None)
+    await update.effective_message.reply_text("عملیات WireGuard لغو شد.")
+    return ConversationHandler.END
+
+
+def main() -> None:
+    cfg = load_config()
+    token = cfg["telegram"].get("token") or ""
+    if not token or token.startswith("PUT_"):
+        raise SystemExit("TELEGRAM BOT TOKEN is not configured in config.json")
+    if not cfg["telegram"].get("allowed_user_ids"):
+        log.warning("allowed_user_ids is empty: every user will be denied until you add your numeric Telegram ID")
+
+    app = Application.builder().token(token).build()
+    app.bot_data["cfg"] = cfg
+
+    app.add_handler(CommandHandler(["start", "help"], cmd_start))
+    app.add_handler(CommandHandler("status", cmd_status))
+    app.add_handler(CommandHandler("audit", cmd_audit))
+    app.add_handler(CommandHandler("errors", cmd_errors))
+    app.add_handler(CommandHandler("heal", cmd_heal))
+    app.add_handler(CommandHandler("nodes", cmd_nodes))
+    app.add_handler(CommandHandler("ports", cmd_ports))
+    app.add_handler(CommandHandler("inbounds", cmd_inbounds))
+    app.add_handler(CommandHandler("outbounds", cmd_outbounds))
+    app.add_handler(CommandHandler("fix", cmd_fix))
+
+    wg_conv = ConversationHandler(
+        entry_points=[CommandHandler("wg", wg_start)],
+        states={
+            WAIT_NOTE: [MessageHandler((filters.TEXT | filters.Document.ALL) & ~filters.COMMAND, _wg_receive_note)],
+            CHOOSE_NODE: [CallbackQueryHandler(wg_choose_node, pattern=r"^wgnode:")],
+            CHOOSE_PORT: [CallbackQueryHandler(wg_choose_port, pattern=r"^wgport:")],
+            WAIT_TAG: [MessageHandler(filters.TEXT & ~filters.COMMAND, wg_receive_tag)],
+            CONFIRM_WG: [CallbackQueryHandler(wg_confirm, pattern=r"^wgconfirm:")],
+        },
+        fallbacks=[CommandHandler("cancel", wg_cancel)],
+        allow_reentry=True,
+    )
+    app.add_handler(wg_conv)
+    app.add_handler(CallbackQueryHandler(on_callback))
+
+    log.info("Rebecca Ops Bot started")
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
+
+
+if __name__ == "__main__":
+    main()

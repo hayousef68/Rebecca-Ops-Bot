@@ -1,0 +1,17 @@
+[Unit]
+Description=Rebecca Ops Telegram Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/rebecca-ops-bot
+ExecStart=/opt/rebecca-ops-bot/.venv/bin/python /opt/rebecca-ops-bot/bot.py
+Environment=OPSBOT_CONFIG=/opt/rebecca-ops-bot/config.json
+Restart=on-failure
+RestartSec=5
+# Keep credentials private
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

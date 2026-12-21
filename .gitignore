@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.pyc
+backups/
+audit_tmp.json
+audit_err.txt
+config.json

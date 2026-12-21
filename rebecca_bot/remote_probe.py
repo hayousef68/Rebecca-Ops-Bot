@@ -1,0 +1,239 @@
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from .config import audit_settings
+from .ssh import SSHManager
+
+REMOTE_SCRIPT = r'''
+import glob
+import json
+import os
+import re
+import socket
+import subprocess
+import time
+
+LOOKBACK_MINUTES = __LOOKBACK__
+LOG_LOOKBACK_HOURS = __LOGLOOKBACK__
+
+def sh(cmd, timeout=20):
+    try:
+        p = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout)
+        return p.stdout or ""
+    except Exception:
+        return ""
+
+out = {"hostname": socket.gethostname(), "now": time.time(), "loadavg": None}
+try:
+    out["loadavg"] = list(os.getloadavg())
+except Exception:
+    pass
+
+# Listening TCP sockets with owning process
+listeners = []
+ss_out = sh("ss -Htlnp")
+for line in ss_out.splitlines():
+    parts = line.split()
+    if len(parts) < 5:
+        continue
+    local = parts[3]
+    if ":" not in local:
+        continue
+    port_s = local.rsplit(":", 1)[-1]
+    if not port_s.isdigit():
+        continue
+    port = int(port_s)
+    procs = re.findall(r'\("([^"]+)",pid=(\d+)', line)
+    if not procs:
+        listeners.append({"port": port, "addr": local, "process": "?", "pid": 0})
+    for name, pid in procs:
+        listeners.append({"port": port, "addr": local, "process": name, "pid": int(pid)})
+
+# Process table
+procs = []
+ps_out = sh("ps -eo pid=,ppid=,etime=,pcpu=,pmem=,args=")
+for line in ps_out.splitlines():
+    m = re.match(r"\s*(\d+)\s+(\d+)\s+(\S+)\s+([\d.]+)\s+([\d.]+)\s+(.*)", line)
+    if not m:
+        continue
+    pid, ppid, etime, pcpu, pmem, args = m.groups()
+    procs.append({
+        "pid": int(pid), "ppid": int(ppid), "etime": etime,
+        "pcpu": float(pcpu), "pmem": float(pmem), "args": args.strip(),
+    })
+
+interesting = []
+for p in procs:
+    a = p["args"]
+    if not any(k in a for k in ("xray", "rebecca-node", "backpack")):
+        continue
+    pid = p["pid"]
+    info = dict(p)
+    try:
+        cg = open(f"/proc/{pid}/cgroup").read().strip().splitlines()[-1]
+    except Exception:
+        cg = ""
+    info["cgroup"] = cg
+    m = re.search(r"system\.slice/([^/]+)\.service", cg)
+    info["unit"] = m.group(1) if m else ""
+    try:
+        info["exe"] = os.readlink(f"/proc/{pid}/exe")
+    except Exception:
+        info["exe"] = ""
+    info["ports"] = sorted({l["port"] for l in listeners if l["pid"] == pid})
+    interesting.append(info)
+
+# systemd unit details for units that own interesting processes
+units = {}
+for info in interesting:
+    u = info.get("unit")
+    if not u or u in units:
+        continue
+    raw = sh(f"systemctl show {u} --property=MainPID,ActiveState,UnitFileState,FragmentPath,Description --no-pager")
+    d = {"unit": u}
+    for line in raw.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            d[k] = v
+    units[u] = d
+
+# Backpack config files
+bconfigs = []
+for path in sorted(glob.glob("/etc/backpack/*.toml")):
+    try:
+        raw = open(path, "r", encoding="utf-8", errors="replace").read()
+    except Exception as e:
+        bconfigs.append({"path": path, "error": str(e)})
+        continue
+    d = {"path": path}
+    try:
+        import tomllib
+        c = tomllib.loads(raw)
+        l3 = c.get("l3", {})
+        d["l3"] = {k: l3.get(k) for k in (
+            "mode", "addr", "carrier", "encap", "iface", "local_ip", "peer_ip",
+            "mtu", "ports", "accept_udp", "preset", "token",
+        )}
+    except Exception as e:
+        d["error"] = str(e)
+        m = re.search(r"ports\s*=\s*\[([^\]]*)\]", raw)
+        if m:
+            d["ports_regex"] = re.findall(r'"([^"]+)"', m.group(1))
+    bconfigs.append(d)
+
+# Backpack logs summary
+blogs = {}
+since_epoch = int(time.time() - LOOKBACK_MINUTES * 60)
+for u in units:
+    if "backpack" not in u:
+        continue
+    logs = sh(f"journalctl -u {u} --since '@{since_epoch}' --no-pager 2>/dev/null", timeout=25)
+    lines = []
+    for l in logs.splitlines():
+        if any(k in l for k in (
+            "still not answering", "is answering again", "nothing is answering",
+            "cannot bind", "address already in use", "handshake did not complete",
+            "tunnel is not up yet", "no handshake has been answered",
+            "layer-3 tunnel stopped", "did not answer in",
+        )):
+            lines.append(l)
+    blogs[u] = {
+        "bind_errors": sum(1 for l in lines if "cannot bind" in l or "address already in use" in l),
+        "still_not_answering": sum(1 for l in lines if "still not answering" in l),
+        "answering_again": sum(1 for l in lines if "is answering again" in l),
+        "handshake_failures": sum(1 for l in lines if "handshake did not complete" in l or "did not answer in" in l),
+        "not_up_warnings": sum(1 for l in lines if "tunnel is not up yet" in l),
+        "last_lines": lines[-12:],
+    }
+
+out["listeners"] = listeners
+out["interesting_procs"] = interesting
+out["units"] = units
+out["backpack_configs"] = bconfigs
+out["backpack_logs"] = blogs
+
+# Recent error/warning lines for node agents, panel services and tunnels
+running_units = sh("systemctl list-units --type=service --state=running --plain --no-legend 2>/dev/null | awk '{print $1}'")
+log_units = set()
+for u in list(units.keys()):
+    u = u.replace(".service", "")
+    if "backpack-monitor" in u or "backpack-webui" in u:
+        continue
+    log_units.add(u)
+for u in running_units.split():
+    u = u.replace(".service", "")
+    if u in ("rebecca", "rebecca-webapp", "rebecca-bot") or u.startswith("backpack-l3-"):
+        log_units.add(u)
+log_since = int(time.time() - LOG_LOOKBACK_HOURS * 3600)
+unit_logs = {}
+for u in sorted(log_units):
+    raw = sh(f"journalctl -u {u} --since '@{log_since}' -n 300 --no-pager 2>/dev/null", timeout=25)
+    matched = []
+    for l in raw.splitlines():
+        low = l.lower()
+        if not any(k in low for k in (
+            "error", "fail", "invalid", "panic", "exception", "traceback", "refused",
+            "timeout", "deadline", "handler not found", "recovery gave up", "apply failed",
+            "cannot bind", "handshake did not complete", "did not answer", "still not answering",
+            "tunnel is not up", "no handshake",
+        )):
+            continue
+        if "failed=0" in low or "tls handshake error" in low:
+            continue
+        matched.append(l)
+    unit_logs[u] = {"lines": matched[-120:], "total_matched": len(matched)}
+out["unit_logs"] = unit_logs
+
+dm = sh("dmesg -T 2>/dev/null | tail -400")
+dlines = []
+cutoff_ts = time.time() - LOG_LOOKBACK_HOURS * 3600
+for l in dm.splitlines():
+    low = l.lower()
+    if not any(k in low for k in ("out of memory", "oom-kill", "killed process", "nf_conntrack: table full", "segfault", "general protection")):
+        continue
+    m = re.match(r"\[([A-Z][a-z]{2} [A-Z][a-z]{2} +\d+ \d\d:\d\d:\d\d \d{4})\]", l)
+    if m:
+        try:
+            import datetime
+            ts = datetime.datetime.strptime(m.group(1), "%a %b %d %H:%M:%S %Y").timestamp()
+            if ts < cutoff_ts:
+                continue
+        except Exception:
+            pass
+    dlines.append(l)
+out["dmesg_errors"] = dlines[-20:]
+
+print(json.dumps(out, ensure_ascii=False))
+'''
+
+
+def probe_server(cfg: dict[str, Any], ssh: SSHManager, server: dict[str, Any]) -> dict[str, Any]:
+    settings = audit_settings(cfg)
+    script = (
+        REMOTE_SCRIPT.replace("__LOOKBACK__", str(int(settings["tunnel_log_lookback_minutes"])))
+        .replace("__LOGLOOKBACK__", str(int(settings.get("log_lookback_hours", 24))))
+    )
+    return ssh.run_python_json(server, script, timeout=120)
+
+
+def probe_all(cfg: dict[str, Any], ssh: SSHManager) -> dict[str, dict[str, Any]]:
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one(item):
+        alias, srv = item
+        s = dict(srv)
+        s["alias"] = alias
+        return alias, probe_server(cfg, ssh, s)
+
+    out: dict[str, dict[str, Any]] = {}
+    items = list(cfg["servers"].items())
+    with ThreadPoolExecutor(max_workers=min(4, max(1, len(items)))) as ex:
+        for alias, data in ex.map(one, items):
+            out[alias] = data
+    return out
+
+
+def probe_to_json(data: dict[str, Any]) -> str:
+    return json.dumps(data, ensure_ascii=False)

@@ -1,0 +1,199 @@
+# Rebecca Ops Bot 🤖
+
+ربات تلگرامی برای بررسی و رفع خودکار مشکلات **پنل Rebecca**، **سرورهای خارج/ایران**، **تانل‌های Backpack (xdi)** و **Xray**؛ به‌همراه ابزار افزودن استاندارد نوت **WireGuard** به‌عنوان اوتباند روی نود دلخواه و روت کردن پورت مشخص به آن.
+
+> همه تغییرات ابتدا بکاپ می‌گیرند، کانفیگ Xray با `xray run -test` اعتبارسنجی می‌شود و سپس در دیتابیس پنل اعمال می‌شود.
+
+---
+
+## ۱) امکانات
+
+### بررسی کامل (`/audit`)
+- **پنل:** وضعیت نودها (`connected`/`xray_status`)، اختلاف `desired_revision` و `applied_revision`، آخرین heartbeat، عملیات گیرکرده (`node_operations`)، عملیات ناموفق، تغییرات اخیر (`recent_actions` شامل حذف/ساخت/ویرایش اینباند و چرخش کلید).
+- **نودهای یتیم:** پیدا کردن سرویس‌های `rebecca-node` و پردازش‌های `xray` که به هیچ نود فعالی تعلق ندارند (مثلاً سرویس نود حذف‌شده که هنوز اجرا می‌شود).
+- **شنود تکراری:** پیدا کردن پورت‌هایی که بیش از یک پردازش Xray/Backpack روی آن گوش می‌دهند (علت اصلی خطای «گاهی به Xray اشتباه وصل می‌شود»).
+- **Xray:** اعتبارسنجی JSON، کلیدهای WireGuard (طول و base64 صحیح بودن)، ارجاع‌های روتینگ به اینباند/اوتباند ناموجود، روتینگ تکراری، مقایسه اینباند/اوتباند کانفیگ با `xray api lsi/lso` (تشخیص handler بارگذاری‌نشده مثل `Xhandler not found`).
+- **تانل:** وضعیت سرویس `backpack`، پورت‌های کانفیگ در برابر پورت‌های شنودشده، پورت‌های تکراری در کانفیگ، پورت‌های فورواردشده‌ای که سمت خارج شنود ندارند، پورت‌های Xray خارج که فوروارد نشده‌اند، خطای `cannot bind`، رویدادهای `still not answering`، خطای هندشیک (`handshake did not complete`) و **عدم تطابق کانفیگ dial ایران با listen خارج** (پورت/توکن).
+- **پنل/اینباند:** اینباندهای جدول پنل که در کانفیگ نودهای فعال نیستند، هاست‌های یتیم، و اینباندهای کانفیگ که در جدول پنل نیستند.
+- **خطاهای واقعی لاگ‌ها:** اسکن لاگ‌های ۲۴ ساعت اخیر `rebecca`، `rebecca-webapp`، `rebecca-bot`، ایجنت‌های نود (`asli2`، `nod3354` و...)، `backpack`، `dmesg` و `node_operations` پنل. خطاها دسته‌بندی می‌شوند: کلید نامعتبر WireGuard، `runtime topology apply failed`، `handler not found`، `xray recovery gave up`، `panic`، خطای هندشیک/قطع تانل، `cannot bind`، `node gRPC dial failed`، خطای شبکه ربات تلگرام پنل، خطای دیتابیس و OOM.
+
+### رفع مشکلات (`/fix` و `/heal`)
+- **`/heal` (دستیار کامل):** ابتدا همه خطاهای ساختاری و لاگ را شناسایی می‌کند، سپس موارد قابل رفع را با تأیید انجام می‌دهد:
+  - توقف/غیرفعال‌سازی سرویس‌های نود حذف‌شده یا یتیم + حذف Xrayهای اضافه (هرگز به سرویس نود فعال دست نمی‌زند).
+  - پاک‌کردن عملیات گیرکرده (`handler not found` / `sync_config` گیرکرده) و ری‌استارت ایجنت برای اعمال نسخه جدید.
+  - **تعمیر کانفیگ Xray:** اگر کلید WireGuard یک اوتباند نامعتبر باشد، کلید صحیح همان endpoint را از نود دیگر پیدا و جایگزین می‌کند؛ اگر پیدا نشد اوتباند خراب را حذف و روتینگش را به `DIRECT` تغییر می‌دهد. اگر کانفیگ هنوز با `xray -test` رد شود، آخرین بکاپ سالم نود را برمی‌گرداند.
+  - ری‌استارت ایجنت/نود در خطاهای `xray recovery gave up`، `panic`، `node gRPC dial failed` یا `xray_status != running`.
+  - حذف پورت‌های تکراری از کانفیگ تانل (با بکاپ؛ اعمال کامل پس از ری‌استارت بعدی تانل یا cron).
+  - مواردی که نیاز به تصمیم انسان دارند (مثل عدم تطابق پورت/توکن دو سر تانل یا خطای شبکه گذرای تلگرام پنل) در بخش «نیاز به بررسی دستی» گزارش می‌شوند و ربات خودسرانه تغییرشان نمی‌دهد.
+  - در پایان، بررسی کامل دوباره اجرا و وضعیت قبل/بعد گزارش می‌شود.
+- **`/errors`:** فقط نمایش خطاهای واقعی لاگ‌ها با تعداد تکرار و آخرین خط، بدون تغییر چیزی.
+- تمام رفع‌ها با تأیید تلگرامی، بکاپ و اعتبارسنجی `xray run -test` انجام می‌شود.
+
+### نوت WireGuard (`/wg`)
+1. نوت را به‌صورت متن یا فایل `.conf` بفرستید.
+2. ربات `[Interface]` و `[Peer]` را پارس و کلیدها را اعتبارسنجی می‌کند (کلید باید base64 معتبر و ۳۲ بایتی باشد؛ اشتباهاتی مثل گذاشتن IP در فیلد PrivateKey رد می‌شود).
+3. نود فعال را از دکمه‌ها انتخاب می‌کنید.
+4. پورت/اینباندی که باید به این اوتباند روت شود را انتخاب می‌کنید (یا «فقط اوتباند بدون روتینگ»).
+5. نام تگ اوتباند را وارد می‌کنید (یا `default`).
+6. ربات اوتباند استاندارد Xray می‌سازد:
+   ```json
+   {
+     "tag": "wg_1212",
+     "protocol": "wireguard",
+     "settings": {
+       "secretKey": "<PrivateKey>",
+       "address": ["10.66.66.2/32"],
+       "peers": [{
+         "publicKey": "<PublicKey>",
+         "endpoint": "host:51820",
+         "allowedIPs": ["0.0.0.0/0", "::/0"],
+         "preSharedKey": "<PresharedKey>",
+         "keepAlive": 25
+       }],
+       "mtu": 1420,
+       "workers": 2,
+       "noKernelTun": false
+     }
+   }
+   ```
+7. روتینگ: قانون `{"type":"field","inboundTag":["<tag>"],"outboundTag":"wg_1212"}` قبل از قانون catch-all درج و قوانین قدیمی همان اینباند اصلاح می‌شوند.
+8. ابتدا `xray run -test` روی همان سرور اجرا می‌شود؛ در صورت خطا هیچ تغییری اعمال نمی‌شود.
+9. بکاپ محلی (`backups/`) و بکاپ سرور (`/root/backups/opsbot/`) ذخیره می‌شود.
+10. `nodes.xray_config` به‌صورت base64 امن به‌روزرسانی و `desired_revision` افزایش می‌یابد؛ ربات تا اعمال شدن منتظر می‌ماند و در صورت گیرکردن یک‌بار ایجنت را ری‌استارت می‌کند؛ سپس وجود اوتباند را با `xray api lso` تأیید می‌کند.
+
+---
+
+## ۲) پیش‌نیازها
+
+- پایتون ۳.۱۰ یا بالاتر روی ماشینی که ربات اجرا می‌شود (ویندوز/لینوکس).
+- دسترسی SSH (root) به هر چهار سرور و به سروری که MySQL پنل روی آن است (پیش‌فرض: `IP سرور پنل`).
+- دستور `mysql` روی سرور پنل (همان‌طور که الان هست).
+- توکن ربات تلگرام از [@BotFather](https://t.me/BotFather) و آیدی عددی خودتان از [@userinfobot](https://t.me/userinfobot).
+
+نصب:
+
+```bash
+cd rebecca-ops-bot
+python -m venv .venv
+# Windows:
+.venv\Scripts\activate
+# Linux:
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+---
+
+## ۳) تنظیمات (`config.json`)
+
+`config.json` شامل اطلاعات واقعی سرورهاست؛ دسترسی فایل را محدود کنید (`chmod 600 config.json`).
+
+| بخش | توضیح |
+|---|---|
+| `telegram.token` | توکن ربات |
+| `telegram.allowed_user_ids` | لیست آیدی عددی تلگرام مجاز؛ اگر خالی باشد هیچ‌کس دسترسی ندارد |
+| `panel.ssh` | مشخصات SSH سروری که MySQL پنل روی آن است |
+| `panel.mysql_bin` / `panel.database` | مسیر/نام دستور mysql و نام دیتابیس (`rebecca`) |
+| `servers.<alias>` | سرورهای `foreign` و `iran`؛ برای هر `iran` باید `tunnel_unit`، `tunnel_config` و `pair` تنظیم شود |
+| `audit.ignored_forward_ports` | پورت‌هایی که عمداً از این تانل‌ها فوروارد نمی‌شوند (پیش‌فرض `6644,7790`) |
+| `audit.log_lookback_hours` | بازه زمانی اسکن لاگ‌های خطا (پیش‌فرض ۲۴ ساعت) |
+| `audit.local_backup_dir` | مسیر بکاپ محلی (پیش‌فرض `./backups`) |
+| `audit.backup_dir` | مسیر بکاپ روی سرور نود (پیش‌فرض `/root/backups/opsbot`) |
+| `audit.stuck_op_minutes` | آستانه تشخیص عملیات گیرکرده |
+
+نمونه کامل در `config.example.json` موجود است.
+
+---
+
+## ۴) اجرا
+
+```bash
+python bot.py
+```
+
+یا با systemd روی لینوکس (فایل `systemd/rebecca-ops-bot.service`):
+
+```bash
+sudo cp -r rebecca-ops-bot /opt/rebecca-ops-bot
+sudo cp /opt/rebecca-ops-bot/systemd/rebecca-ops-bot.service /etc/systemd/system/
+# مسیر WorkingDirectory و ExecStart را در صورت نیاز اصلاح کنید
+sudo systemctl daemon-reload
+sudo systemctl enable --now rebecca-ops-bot
+journalctl -u rebecca-ops-bot -f
+```
+
+---
+
+## ۵) دستورهای ربات
+
+| دستور | کار |
+|---|---|
+| `/audit` | بررسی کامل و نمایش گزارش دسته‌بندی‌شده (🔴 بحرانی / 🟡 هشدار / 🔵 اطلاع) |
+| `/errors` | خطاهای واقعی لاگ‌های پنل، نود، Xray و تانل با تعداد تکرار |
+| `/heal` | شناسایی و رفع خودکار همه خطاهای شناخته‌شده (با تأیید) + گزارش وضعیت بعد |
+| `/status` | خلاصه سریع نودها و تانل‌ها |
+| `/nodes` | لیست نودها + ایجنت/Xray هر نود |
+| `/ports` | ماتریس پورت‌های Xray خارج و کانفیگ/شنود تانل ایران |
+| `/inbounds` | اینباندها و هاست‌های پنل |
+| `/outbounds 19` | اوتباندها و قوانین روتینگ نود |
+| `/fix` | منوی رفع مشکل با تأیید |
+| `/wg` | افزودن نوت WireGuard (متن یا فایل) به نود و روت پورت |
+| `/cancel` | لغو عملیات جاری |
+
+---
+
+## ۶) خط فرمان (بدون تلگرام)
+
+```bash
+python -m rebecca_bot.cli audit            # گزارش متنی
+python -m rebecca_bot.cli audit --json     # گزارش JSON
+python -m rebecca_bot.cli errors           # خطاهای لاگ‌ها
+python -m rebecca_bot.cli heal             # شناسایی و رفع خودکار
+python -m rebecca_bot.cli nodes
+python -m rebecca_bot.cli ports
+python -m rebecca_bot.cli outbounds 19
+python -m rebecca_bot.cli validate-note --file wg.conf
+python -m rebecca_bot.cli wg --node 19 --port 1212 --tag wg_1212 --file wg.conf
+python -m rebecca_bot.cli fix-safe
+python -m rebecca_bot.cli dedupe-tunnel ir1
+```
+
+---
+
+## ۷) نکات ایمنی و رفتار پنل
+
+- **حالت کانفیگ نودها:** نودهای فعلی در حالت `custom` هستند؛ ربات `nodes.xray_config` همان نود را ویرایش می‌کند و `desired_revision` را زیاد می‌کند تا ایجنت کانفیگ را اعمال کند.
+- **چرخش کلید اینباند:** در این نسخه از پنل، ویرایش اینباند (حتی تغییر ساده) ممکن است کلیدهای `encryption/decryption` را عوض کند؛ کاربران باید سابسکریپشن را رفرش کنند. ربات این تغییرات را در گزارش (`recent_action`) نشان می‌دهد.
+- **نود حذف‌شده:** ردیف‌های `deleted` در جدول `nodes` باقی می‌مانند؛ مهم این است که سرویس/پردازش متناظرشان روی سرور خاموش باشد. ربات همین را بررسی و رفع می‌کند.
+- **تشخیص ایجنت یتیم:** ایجنت `rebecca-node` با پورت گوش‌دادنش (`nodes.port`) به نود فعال نسبت داده می‌شود؛ اگر پورت آن در نودهای فعال نباشد، یتیم محسوب و متوقف می‌شود.
+- **بکاپ‌ها:** قبل از هر تغییر کانفیگ، نسخه قبلی هم در `backups/` کنار ربات و هم در `/root/backups/opsbot/` روی سرور نود ذخیره می‌شود.
+- **عدم دسترسی:** فقط آیدی‌های داخل `allowed_user_ids` پاسخ می‌گیرند.
+
+---
+
+## ۸) ساختار پروژه
+
+```
+rebecca-ops-bot/
+├── bot.py                    # ربات تلگرام
+├── config.json / config.example.json
+├── requirements.txt
+├── rebecca_bot/
+│   ├── config.py             # خواندن و اعتبارسنجی کانفیگ
+│   ├── ssh.py                # اجرای دستور/اسکریپت روی سرورها با paramiko
+│   ├── remote_probe.py       # جمع‌آوری اطلاعات زنده سرور (ss/ps/systemd/backpack logs)
+│   ├── panel.py              # کوئری‌های دیتابیس پنل از طریق SSH + mysql
+│   ├── runtime.py            # نگاشت نود ↔ ایجنت ↔ Xray و تشخیص یتیم‌ها
+│   ├── xray.py               # API زنده (lsi/lso) و اعتبارسنجی کانفیگ
+│   ├── wireguard.py          # پارس نوت، ساخت اوتباند، روتینگ، بررسی کلیدها
+│   ├── audit.py              # تمام بررسی‌ها و تولید گزارش
+│   ├── errors.py             # دسته‌بندی خطاهای لاگ پنل/Xray/تانل
+│   ├── heal.py               # رفع خودکار خطاها (تعمیر/rollback کانفیگ، ری‌استارت، ...)
+│   ├── fixer.py              # رفع‌های ایمن
+│   ├── ops.py                # عملیات سطح بالا (اعمال WG، انتظار برای sync)
+│   ├── formatting.py         # قالب‌بندی پیام‌های فارسی تلگرام
+│   └── cli.py                # رابط خط فرمان
+├── tests/test_wireguard.py
+├── tests/test_errors.py
+└── systemd/rebecca-ops-bot.service
+```
