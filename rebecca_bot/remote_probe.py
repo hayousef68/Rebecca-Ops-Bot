@@ -169,16 +169,16 @@ for u in running_units.split():
 log_since = int(time.time() - LOG_LOOKBACK_HOURS * 3600)
 unit_logs = {}
 for u in sorted(log_units):
-    raw = sh(f"journalctl -u {u} --since '@{log_since}' -n 300 --no-pager 2>/dev/null", timeout=25)
+    raw = sh(f"journalctl -u {u} --since '@{log_since}' -n 5000 -o short-iso --no-pager 2>/dev/null", timeout=25)
     matched = []
     for l in raw.splitlines():
         low = l.lower()
         if not any(k in low for k in (
-            "error", "fail", "invalid", "panic", "exception", "traceback", "refused",
+            "error", "fatal", "fail", "invalid", "panic", "exception", "traceback", "refused",
             "timeout", "deadline", "handler not found", "recovery gave up", "apply failed",
             "cannot bind", "handshake did not complete", "did not answer", "still not answering",
             "tunnel is not up", "no handshake",
-        )):
+        )) and not re.search(__PATTERNS__, l, re.I):
             continue
         if "failed=0" in low or "tls handshake error" in low:
             continue
@@ -205,16 +205,78 @@ for l in dm.splitlines():
     dlines.append(l)
 out["dmesg_errors"] = dlines[-20:]
 
+# Read-only health snapshot
+def usage(flag):
+    rows = []
+    for l in sh("df " + flag + " -x tmpfs -x devtmpfs -x overlay -x squashfs 2>/dev/null").splitlines()[1:]:
+        p = l.split()
+        if len(p) >= 6 and p[4].rstrip("%").isdigit():
+            rows.append({"mount": " ".join(p[5:]), "used": int(p[4].rstrip("%"))})
+    return rows
+
+def read(path):
+    try:
+        return open(path).read().strip()
+    except Exception:
+        return ""
+
+mem = dict(re.findall(r"^(\w+):\s+(\d+)", read("/proc/meminfo"), re.M))
+health = {"disks": usage("-P"), "inodes": usage("-Pi"), "cpus": os.cpu_count(),
+          "mem_total_kb": int(mem.get("MemTotal", 0)),
+          "mem_available_kb": int(mem["MemAvailable"]) if "MemAvailable" in mem else None,
+          "ntp_synced": sh("timedatectl show -p NTPSynchronized --value 2>/dev/null").strip()}
+for key in ("count", "max"):
+    v = read("/proc/sys/net/netfilter/nf_conntrack_" + key)
+    health["conntrack_" + key] = int(v) if v.isdigit() else 0
+bad = {}
+for l in sh("systemctl list-units --type=service --all --plain --no-legend 2>/dev/null").splitlines():
+    p = l.split()
+    if len(p) >= 4 and (p[2] == "failed" or p[3] == "auto-restart"):
+        bad[p[0]] = p[3]
+watched = ("rebecca", "mysql", "mariadb", "nginx", "docker.", "xray", "backpack-l3")
+for l in sh("systemctl list-unit-files --type=service --state=enabled --plain --no-legend 2>/dev/null").splitlines():
+    u = l.split()[0] if l.split() else ""
+    if "@." in u or not u.startswith(watched):
+        continue
+    state = sh("systemctl show " + u + " -p ActiveState -p Type --value 2>/dev/null").split()
+    if ("inactive" in state or "failed" in state) and "oneshot" not in state:
+        bad[u] = "down"
+containers = []
+for l in sh("docker ps -a --format '{{.Names}}|{{.Status}}' 2>/dev/null").splitlines():
+    name, _, status = l.partition("|")
+    low = status.lower()
+    if "restarting" in low or "unhealthy" in low or (low.startswith("exited") and "exited (0)" not in low):
+        containers.append({"name": name, "status": status})
+health["bad_containers"] = containers
+health["bad_services"] = [{"unit": u, "state": s} for u, s in sorted(bad.items())]
+certs = []
+paths = glob.glob("/etc/letsencrypt/live/*/cert.pem") + glob.glob("/var/lib/rebecca/certs/**/*.pem", recursive=True)
+for path in paths[:20]:
+    end = sh("openssl x509 -enddate -noout -in '" + path.replace("'", "'\\''") + "' 2>/dev/null").strip()
+    if end.startswith("notAfter="):
+        try:
+            import ssl
+            certs.append({"path": path, "days_left": int((ssl.cert_time_to_seconds(end[9:]) - time.time()) // 86400)})
+        except Exception:
+            pass
+health["certs"] = certs
+out["health"] = health
+
 print(json.dumps(out, ensure_ascii=False))
 '''
 
 
 def probe_server(cfg: dict[str, Any], ssh: SSHManager, server: dict[str, Any]) -> dict[str, Any]:
     settings = audit_settings(cfg)
+    from .errors import PATTERNS
+
+    # The generic bucket is covered by the keyword list above.
+    combined = "|".join(p[1] for p in PATTERNS if p[0] != "panel_generic_error")
     script = (
         REMOTE_SCRIPT.replace("__LOOKBACK__", str(int(settings["tunnel_log_lookback_minutes"])))
         .replace("__LOGLOOKBACK__", str(int(settings.get("log_lookback_hours", 24))))
     )
+    script = script.replace("__PATTERNS__", repr(combined))
     return ssh.run_python_json(server, script, timeout=120)
 
 
@@ -225,7 +287,10 @@ def probe_all(cfg: dict[str, Any], ssh: SSHManager) -> dict[str, dict[str, Any]]
         alias, srv = item
         s = dict(srv)
         s["alias"] = alias
-        return alias, probe_server(cfg, ssh, s)
+        try:
+            return alias, probe_server(cfg, ssh, s)
+        except Exception as exc:  # noqa: BLE001 - one dead server must not hide the others
+            return alias, {"probe_error": str(exc)[:300]}
 
     out: dict[str, dict[str, Any]] = {}
     items = list(cfg["servers"].items())

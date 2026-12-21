@@ -1,0 +1,163 @@
+"""End-to-end check of the panel and servers, with per-issue fixes."""
+from __future__ import annotations
+
+import hashlib
+import re
+import shlex
+from typing import Any
+
+from . import fixer, ops
+from .config import panel_server
+from .health import hint_for
+
+PANEL_HOST = "panel-host"
+_UNIT = re.compile(r"^[A-Za-z0-9_.@:-]+$")
+
+SECTIONS: list[tuple[str, tuple[str, ...]]] = [
+    ("اتصال پنل و سرورها", ("server_", "servers_", "panel_unreachable")),
+    ("سلامت سیستم (دیسک، رم، CPU، ساعت)", ("health_disk", "health_inode", "health_memory", "health_load", "health_conntrack", "health_time")),
+    ("سرویس‌ها و کانتینرها", ("health_service", "health_docker")),
+    ("گواهی TLS و phpMyAdmin", ("health_cert", "phpmyadmin_")),
+    ("نودها و Xray", ("node_", "xray_", "inbound_", "outbound_", "config_", "orphan_", "duplicate_", "stuck_", "failed_")),
+    ("تانل‌ها", ("tunnel_", "foreign_port")),
+    ("لاگ‌ها", ("log_",)),
+]
+# Still meaningful when the panel database cannot be read.
+_WITHOUT_PANEL = 4
+
+
+def server_for(cfg: dict[str, Any], alias: str) -> dict[str, Any]:
+    if alias in cfg["servers"]:
+        return {**cfg["servers"][alias], "alias": alias}
+    return {**panel_server(cfg), "alias": alias}
+
+
+def _plan(cfg: dict[str, Any], f: Any) -> tuple[str, str, str] | None:
+    """Return (kind, human description, shell script) for a fixable finding."""
+    code, target = f.code, f.target or ""
+    if code == "health_service" and _UNIT.match(target):
+        u = shlex.quote(target)
+        return "shell", f"ری‌استارت سرویس {target}", (
+            f"systemctl is-enabled -q {u} || {{ echo 'service is disabled'; exit 1; }}\n"
+            f"systemctl reset-failed {u}; systemctl restart {u} && sleep 3 && systemctl is-active {u}"
+        )
+    if code == "health_docker" and _UNIT.match(target):
+        return "shell", f"ری‌استارت کانتینر {target}", f"docker restart {shlex.quote(target)}"
+    if code == "health_disk":
+        return "shell", "پاک‌سازی: لاگ‌های آرشیوی journal تا ۵۰۰ مگابایت و کش apt", (
+            "journalctl --vacuum-size=500M; command -v apt-get >/dev/null && apt-get clean; df -h /"
+        )
+    if code == "health_time":
+        return "shell", "فعال‌سازی همگام‌سازی ساعت (NTP)", "timedatectl set-ntp true"
+    if code == "health_conntrack":
+        return "shell", "دو برابر کردن سقف conntrack (دائمی)", (
+            "set -e\nn=$(( $(cat /proc/sys/net/netfilter/nf_conntrack_max) * 2 ))\n"
+            "echo \"net.netfilter.nf_conntrack_max=$n\" > /etc/sysctl.d/99-opsbot.conf\n"
+            "sysctl -p /etc/sysctl.d/99-opsbot.conf"
+        )
+    cert = re.match(r"^/etc/letsencrypt/live/([A-Za-z0-9_.-]+)/cert\.pem$", target)
+    if code == "health_cert" and cert:
+        return "shell", f"تمدید گواهی {cert.group(1)} با certbot", (
+            f"certbot renew --cert-name {shlex.quote(cert.group(1))} && {{ systemctl reload nginx 2>/dev/null || true; }}"
+        )
+    if code in ("node_not_connected", "node_xray_not_running") and f.node_id:
+        return "node", f"ری‌استارت ایجنت نود {f.node_id}", ""
+    if code in ("stuck_operation", "node_revision_mismatch"):
+        return "stuck", "رفع عملیات گیرکرده همه نودها (و ری‌استارت ایجنت در صورت نیاز)", ""
+    if code in ("orphan_agent", "orphan_xray") or (code == "duplicate_listener" and f.fixable):
+        return "orphans", "توقف سرویس‌ها و پردازش‌های یتیم", ""
+    if code in ("tunnel_duplicate_ports", "tunnel_bind_errors") and f.server in cfg["servers"]:
+        return "dedupe", f"حذف پورت تکراری تانل {f.server}", ""
+    if code == "tunnel_not_active" and f.server in cfg["servers"]:
+        unit = str(cfg["servers"][f.server].get("tunnel_unit") or "")
+        if _UNIT.match(unit):
+            return "shell", f"ری‌استارت تانل {unit}", (
+                f"systemctl restart {shlex.quote(unit)} && sleep 3 && systemctl is-active {shlex.quote(unit)}"
+            )
+    return None
+
+
+def _issue(cfg: dict[str, Any], f: Any) -> dict[str, Any]:
+    plan = _plan(cfg, f)
+    # Global fixes share one key so they are offered (and run) once.
+    if plan and plan[0] in ("stuck", "orphans"):
+        ident = plan[0]
+    else:
+        # Log findings have no target; their title carries the unit name.
+        unit = f.title if f.code.startswith("log_") else f.target
+        ident = f"{f.code}|{f.server}|{f.node_id}|{unit}"
+    return {
+        "key": hashlib.sha1(ident.encode()).hexdigest()[:8],
+        "severity": f.severity, "code": f.code, "title": f.title, "detail": str(f.detail)[:200],
+        "server": f.server, "hint": hint_for(f.code), "fix": plan[1] if plan else None,
+    }
+
+
+def run(cfg: dict[str, Any], ssh: Any, panel: Any) -> dict[str, Any]:
+    report = ops.get_report(cfg, ssh, panel, check_runtime=True)
+    order = {"critical": 0, "warn": 1}
+    found = sorted((f for f in report.findings if f.severity in order), key=lambda f: order[f.severity])
+    panel_down = any(f.code == "panel_unreachable" for f in found)
+    sections = []
+    for i, (name, prefixes) in enumerate(SECTIONS):
+        hits = [f for f in found if f.code.startswith(prefixes)]
+        if any(f.severity == "critical" for f in hits):
+            mark = "🔴"
+        elif hits:
+            mark = "🟡"
+        else:
+            mark = "⚪️" if panel_down and i >= _WITHOUT_PANEL else "✅"
+        sections.append((mark, name, len(hits)))
+    return {"report": report, "sections": sections, "issues": [_issue(cfg, f) for f in found]}
+
+
+def apply(cfg: dict[str, Any], ssh: Any, panel: Any, keys: list[str]) -> list[str]:
+    """Fix the given issues, then re-check and say what is really resolved."""
+    result = run(cfg, ssh, panel)
+    report = result["report"]
+    todo: dict[str, tuple[Any, dict[str, Any]]] = {}
+    for f in report.findings:
+        item = _issue(cfg, f)
+        if item["key"] in keys and item["fix"]:
+            todo.setdefault(item["key"], (f, item))
+    if not todo:
+        return ["موردی برای رفع پیدا نشد (احتمالاً قبلاً رفع شده است)."]
+    lines: list[str] = []
+    for f, item in todo.values():
+        kind, label, script = _plan(cfg, f)
+        try:
+            if kind == "shell":
+                res = ssh.run(server_for(cfg, f.server), script, timeout=180)
+                out = (res.stdout + res.stderr).strip()[-300:]
+                lines.append(f"{label}: {'اجرا شد' if res.rc == 0 else 'ناموفق'} {out}")
+            elif kind == "node":
+                lines.append(f"{label}: {fixer.restart_node_agent(cfg, ssh, report, f.node_id)}")
+            elif kind == "stuck":
+                lines += fixer.fix_stuck_operations(cfg, ssh, panel, report)
+            elif kind == "orphans":
+                lines += fixer.fix_orphan_services(cfg, ssh, report)
+            else:
+                lines += fixer.dedupe_tunnel_ports(cfg, ssh, f.server)
+        except Exception as exc:  # noqa: BLE001
+            lines.append(f"{label}: خطا {exc}")
+    left = {i["key"] for i in run(cfg, ssh, panel)["issues"]}
+    for key, (_f, item) in todo.items():
+        lines.append(("❌ هنوز باقی است: " if key in left else "✅ برطرف شد: ") + item["title"])
+    return lines
+
+
+def format_result(result: dict[str, Any]) -> str:
+    from .formatting import esc
+
+    lines = ["🧭 <b>بررسی صفر تا صد</b>", ""]
+    lines += [f"{mark} {name}" + (f" — {n} مورد" if n else "") for mark, name, n in result["sections"]]
+    if not result["issues"]:
+        lines.append("\nایرادی در موارد بررسی‌شده پیدا نشد.")
+    for num, i in enumerate(result["issues"], 1):
+        lines.append(f"\n<b>{num}.</b> {'🔴' if i['severity'] == 'critical' else '🟡'} <b>{esc(i['title'])}</b>")
+        if i["detail"]:
+            lines.append(f"<code>{esc(i['detail'])}</code>")
+        if i["hint"]:
+            lines.append(f"💡 {esc(i['hint'])}")
+        lines.append(f"🔧 {esc(i['fix'])}" if i["fix"] else "✋ نیاز به بررسی دستی")
+    return "\n".join(lines)

@@ -5,6 +5,7 @@ import json
 import sys
 from pathlib import Path
 
+from . import fullcheck
 from . import fixer, formatting, heal, ops, phpmyadmin, wireguard
 from .config import audit_settings, load_config
 
@@ -24,6 +25,8 @@ def main(argv: list[str] | None = None) -> int:
     p_ob = sub.add_parser("outbounds", help="show node outbounds and routing")
     p_ob.add_argument("node_id", type=int)
 
+    p_check = sub.add_parser("check", help="full check; --fix KEY applies one fix")
+    p_check.add_argument("--fix", action="append", metavar="KEY")
     sub.add_parser("fix-safe", help="apply safe automatic fixes")
     p_err = sub.add_parser("errors", help="show recent panel/xray/tunnel errors from logs")
     p_err.add_argument("--json", action="store_true")
@@ -45,6 +48,17 @@ def main(argv: list[str] | None = None) -> int:
     cfg = load_config(args.config)
     ssh = ops.make_ssh(cfg)
     panel = ops.make_panel(cfg, ssh)
+
+    if args.cmd == "check":
+        if args.fix:
+            print("\n".join(fullcheck.apply(cfg, ssh, panel, args.fix)))
+        else:
+            result = fullcheck.run(cfg, ssh, panel)
+            print(fullcheck.format_result(result))
+            for i in result["issues"]:
+                if i["fix"]:
+                    print(f"--fix {i['key']}  {i['fix']}")
+        return 0
 
     if args.cmd == "validate-note":
         text = Path(args.file).read_text(encoding="utf-8")
@@ -91,7 +105,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.json:
             print(json.dumps([e.__dict__ for e in report.errors], ensure_ascii=False, indent=2))
         else:
-            print(formatting.format_errors(report.errors))
+            print(formatting.format_errors(report.errors, report.findings))
         return 0
 
     if args.cmd == "heal":

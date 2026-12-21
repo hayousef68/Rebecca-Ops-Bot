@@ -5,6 +5,7 @@ from typing import Any
 
 from . import phpmyadmin as pma
 from . import wireguard as wg
+from .health import hint_for
 
 
 def esc(value: Any) -> str:
@@ -28,14 +29,27 @@ def split_text(text: str, limit: int = 3900) -> list[str]:
     return chunks
 
 
-def format_errors(events: list[Any]) -> str:
+def format_errors(events: list[Any], findings: list[Any] | None = None) -> str:
+    problems = [f for f in findings or [] if str(f.code).startswith(("health_", "server_", "servers_", "panel_unreachable"))]
+    head: list[str] = []
+    for f in problems:
+        head.append(f"{'🔴' if f.severity == 'critical' else '🟡'} <b>{esc(f.title)}</b>")
+        if hint_for(f.code):
+            head.append(f"   💡 {esc(hint_for(f.code))}")
+    if head:
+        head = ["🖥 <b>مشکلات سرور</b>", *head, ""]
+        if not events:
+            return "\n".join(head)
     if not events:
         return "✅ خطایی در لاگ‌های پنل، نودها، Xray و تانل‌ها پیدا نشد."
     icon = {"critical": "🔴", "warn": "🟡", "info": "🔵"}
-    lines = ["🧾 <b>خطاهای شناسایی‌شده در لاگ‌ها</b>", ""]
+    lines = [*head, "🧾 <b>خطاهای شناسایی‌شده در لاگ‌ها</b>", ""]
     for ev in events:
         fix = " 🔧 قابل رفع خودکار" if ev.fix_kind else ""
-        lines.append(f"{icon.get(ev.severity, '•')} <b>{esc(ev.title)}</b>{fix}")
+        old = " (قدیمی)" if getattr(ev, "stale", False) else ""
+        lines.append(f"{icon.get(ev.severity, '•')} <b>{esc(ev.title)}</b>{old}{fix}")
+        if hint_for(f"log_{ev.code}"):
+            lines.append(f"   💡 {esc(hint_for('log_' + ev.code))}")
         lines.append(f"   سرور/واحد: <code>{esc(ev.server)} / {esc(ev.unit)}</code> | تکرار: <b>{ev.count}</b>")
         if ev.last_line:
             last = ev.last_line.replace("\n", " ")
@@ -142,6 +156,8 @@ def format_audit(report: Any) -> str:
             if len(detail) > 220:
                 detail = detail[:217] + "..."
             lines.append(f"   <code>{esc(detail)}</code>")
+        if hint_for(f.code):
+            lines.append(f"   💡 {esc(hint_for(f.code))}")
     return "\n".join(lines)
 
 

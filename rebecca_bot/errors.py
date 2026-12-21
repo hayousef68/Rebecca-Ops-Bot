@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import datetime as dt
 import re
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -14,9 +16,10 @@ class ErrorEvent:
     title: str
     detail: str
     fix_kind: str | None = None
-    count: int = 1
+    count: int = 0
     last_line: str = ""
     samples: list[str] = field(default_factory=list)
+    stale: bool = False
 
 
 # Order matters: specific patterns first.
@@ -24,7 +27,7 @@ PATTERNS: list[tuple[str, str, str, str, str | None]] = [
     ("invalid_wireguard_key", r"invalid WireGuard secret key|failed to deserialize key|illegal base64 data at input byte", "critical", "کلید WireGuard در کانفیگ Xray نامعتبر است", "wg_repair"),
     ("runtime_apply_failed", r"runtime topology apply failed", "critical", "اعمال کانفیگ Xray روی نود شکست خورد", "config_repair"),
     ("handler_not_found", r"handler not found|failed to get handler|failed to remove user", "warn", "خطای handler not found در عملیات نود", "stuck_ops"),
-    ("xray_recovery", r"xray recovery gave up|xray is not running|xray exited|restarting Xray", "critical", "Xray متوقف شده / بازیابی ناموفق", "restart_agent"),
+    ("xray_recovery", r"xray recovery gave up|xray is not running|xray exited", "critical", "Xray متوقف شده / بازیابی ناموفق", "restart_agent"),
     ("xray_panic", r"panic:", "critical", "پنیک در Xray یا ایجنت", "restart_agent"),
     ("tunnel_handshake", r"handshake did not complete|did not answer in \d+ attempts|no handshake has been answered|tunnel is not up yet|layer-3 tunnel stopped|carrier's flow stopped answering", "critical", "هندشیک تانل برقرار نمی‌شود", None),
     ("tunnel_bind", r"cannot bind|address already in use", "warn", "خطای bind پورت در تانل", "dedupe_tunnel"),
@@ -33,7 +36,7 @@ PATTERNS: list[tuple[str, str, str, str, str | None]] = [
     ("panel_telegram_network", r"telegram\.error\.NetworkError|httpx\.(ConnectError|ReadError)|httpcore\.(ConnectError|ReadError)", "warn", "خطای شبکه ربات تلگرام پنل (گذرا)", None),
     ("panel_db_error", r"sqlalchemy|database is locked|OperationalError|Access denied for user|Lost connection to MySQL", "critical", "خطای دیتابیس پنل", None),
     ("oom", r"out of memory|oom-kill|killed process|too many orphaned|nf_conntrack: table full", "critical", "فشار حافظه/سوکت روی سرور", None),
-    ("panel_generic_error", r"\bERROR\b|Traceback \(most recent call last\)", "warn", "خطای عمومی در لاگ پنل", None),
+    ("panel_generic_error", r"\bERROR\b|\bFATAL\b|\bfailed to\b|Traceback \(most recent call last\)", "warn", "خطای ناشناخته در لاگ", None),
 ]
 
 _COMPILED = [(code, re.compile(pat, re.I), sev, title, fix) for code, pat, sev, title, fix in PATTERNS]
@@ -47,6 +50,18 @@ def classify_line(line: str) -> tuple[str, str, str, str | None] | None:
         if rx.search(line):
             return code, sev, title, fix
     return None
+
+
+STALE_AFTER_SECONDS = 3600
+
+
+def line_age(line: str) -> float | None:
+    """Age in seconds of a `journalctl -o short-iso` line, or None if unknown."""
+    try:
+        stamp = dt.datetime.strptime(line.split(None, 1)[0], "%Y-%m-%dT%H:%M:%S%z")
+    except (ValueError, IndexError):
+        return None
+    return time.time() - stamp.timestamp()
 
 
 def scan_errors(probes: dict[str, dict[str, Any]], panel: Any | None = None, ops: list[dict[str, Any]] | None = None) -> list[ErrorEvent]:
@@ -100,10 +115,12 @@ def scan_errors(probes: dict[str, dict[str, Any]], panel: Any | None = None, ops
         server, unit, code = key
         if code == "panel_generic_error" and (server, unit) in units_with_network:
             grouped.pop(key, None)
-        if code == "panel_generic_error" and not (unit.startswith("rebecca") or unit.startswith("node_operations")):
-            grouped.pop(key, None)
 
     out = list(grouped.values())
+    for ev in out:
+        age = line_age(ev.last_line)
+        if age is not None and age > STALE_AFTER_SECONDS:
+            ev.stale, ev.fix_kind, ev.severity = True, None, "warn" if ev.severity == "critical" else "info"
     order = {"critical": 0, "warn": 1, "info": 2}
     out.sort(key=lambda e: (order.get(e.severity, 9), e.server, e.unit, e.code))
     for ev in out:

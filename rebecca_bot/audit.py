@@ -7,13 +7,14 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from . import errors as errs
+from . import health
 from . import phpmyadmin as pma
 from . import runtime as rt
 from . import wireguard as wg
 from . import xray
-from .config import audit_settings
+from .config import audit_settings, panel_server
 from .panel import PanelDB, PanelError
-from .remote_probe import probe_all
+from .remote_probe import probe_all, probe_server
 from .ssh import SSHManager, SSHCommandError
 
 
@@ -27,6 +28,7 @@ class Finding:
     node_id: int | None = None
     fixable: bool = False
     fix_kind: str | None = None
+    target: str = ""
 
 
 @dataclass
@@ -138,6 +140,35 @@ def build_port_matrix(cfg: dict[str, Any], probes: dict[str, dict[str, Any]], pa
     return {"foreign": foreign, "iran": iran, "panel_inbound_ports": sorted(panel_ports)}
 
 
+def _scan_hosts(cfg, ssh, report, probes):
+    """Probe every server, plus the panel host when it is not one of them."""
+    if probes is None:
+        try:
+            probes = probe_all(cfg, ssh)
+        except Exception as exc:  # noqa: BLE001
+            report.add(Finding("critical", "servers_unreachable", "خطا در اتصال به سرورها", str(exc)))
+            probes = {}
+    # Kept apart from report.probes: orphan detection must never act on the panel host.
+    hosts = dict(probes)
+    try:
+        ps = panel_server(cfg)
+    except Exception:  # noqa: BLE001
+        ps = {}
+    if ps.get("host") and ps["host"] not in {s.get("host") for s in cfg["servers"].values()}:
+        try:
+            hosts["panel-host"] = probe_server(cfg, ssh, {**ps, "alias": "panel-host"})
+        except Exception as exc:  # noqa: BLE001
+            hosts["panel-host"] = {"probe_error": str(exc)[:300]}
+    for alias, probe in hosts.items():
+        if probe.get("probe_error"):
+            report.add(Finding("critical", "server_unreachable", f"سرور {alias} از طریق SSH در دسترس نیست",
+                               probe["probe_error"], server=alias))
+        for sev, code, title, detail, target in health.findings(probe):
+            report.add(Finding(sev, code, f"[{alias}] {title}", detail, server=alias, target=target))
+    report.probes = probes
+    return probes, hosts
+
+
 def run_audit(
     cfg: dict[str, Any],
     ssh: SSHManager,
@@ -160,6 +191,12 @@ def run_audit(
         snap_settings = snap.get("settings") or {}
     except Exception as exc:  # noqa: BLE001
         report.add(Finding("critical", "panel_unreachable", "پنل در دسترس نیست", str(exc), server="panel"))
+        # The database being down is when host checks matter most.
+        _, hosts = _scan_hosts(cfg, ssh, report, probes)
+        report.errors = errs.scan_errors(hosts)
+        for ev in report.errors:
+            report.add(Finding(ev.severity, f"{'oldlog' if ev.stale else 'log'}_{ev.code}",
+                               f"[{ev.server}/{ev.unit}] {ev.title}", ev.last_line[:200], server=ev.server))
         return report
 
     report.nodes = nodes
@@ -167,13 +204,9 @@ def run_audit(
     deleted_nodes = [n for n in nodes if n["status"] == "deleted"]
     report.active_nodes = active_nodes
 
-    if probes is None:
-        try:
-            probes = probe_all(cfg, ssh)
-        except Exception as exc:  # noqa: BLE001
-            report.add(Finding("critical", "servers_unreachable", "خطا در اتصال به سرورها", str(exc)))
-            probes = {}
-    report.probes = probes
+
+    probes, host_probes = _scan_hosts(cfg, ssh, report, probes)
+    down = {alias for alias, p in probes.items() if p.get("probe_error")}
 
     # ---- phpMyAdmin embedded in the panel -------------------------------
     try:
@@ -253,7 +286,9 @@ def run_audit(
     for n in active_nodes:
         nid = n["id"]
         info = runtime_map.get(nid, {})
-        if not info.get("server"):
+        if info.get("server_alias") in down:
+            pass
+        elif not info.get("server"):
             report.add(Finding("critical", "node_server_unknown", f"نود {nid}: سرور متناظر در کانفیگ ربات پیدا نشد",
                                f"address={n['address']}", node_id=nid))
         else:
@@ -320,7 +355,7 @@ def run_audit(
     # ---- tunnels ---------------------------------------------------------
     ignored = settings["ignored_forward_ports"]
     for alias, srv in cfg["servers"].items():
-        if srv["role"] != "iran":
+        if srv["role"] != "iran" or alias in down:
             continue
         probe = probes.get(alias, {})
         unit = srv.get("tunnel_unit")
@@ -478,7 +513,7 @@ def run_audit(
 
     # ---- log-based error scan (panel, node agents, xray, tunnels) --------
     try:
-        events = errs.scan_errors(probes, panel, ops=all_ops)
+        events = errs.scan_errors(host_probes, panel, ops=all_ops)
     except Exception as exc:  # noqa: BLE001
         events = []
         report.add(Finding("warn", "log_scan_failed", "اسکن خطاهای لاگ ناموفق بود", str(exc)))
@@ -494,8 +529,8 @@ def run_audit(
         report.add(
             Finding(
                 ev.severity,
-                f"log_{ev.code}",
-                f"[{ev.server}/{ev.unit}] {ev.title}",
+                f"{'oldlog' if ev.stale else 'log'}_{ev.code}",
+                f"[{ev.server}/{ev.unit}] {ev.title}" + (" (قدیمی‌تر از یک ساعت)" if ev.stale else ""),
                 f"count={ev.count} last={ev.last_line[:200]}",
                 server=ev.server,
                 node_id=unit_to_node.get((ev.server, ev.unit)),
