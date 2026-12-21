@@ -72,6 +72,8 @@ SELECT '===HOSTS===';
 SELECT id,remark,address,port,inbound_tag,is_disabled,security,alpn FROM hosts ORDER BY id;
 SELECT '===ACTIONS===';
 SELECT id,action_type,resource_type,resource_key,LEFT(COALESCE(summary,''),160),actor_username,created_at FROM recent_actions WHERE created_at >= NOW() - INTERVAL 24 HOUR ORDER BY id DESC LIMIT 60;
+SELECT '===SETTINGS===';
+SELECT phpmyadmin_enabled,phpmyadmin_port,phpmyadmin_path,COALESCE(phpmyadmin_public_url,''),COALESCE(phpmyadmin_login_mode,'') FROM settings LIMIT 1;
 """
         raw = self._run_sql(sql)
         sections: dict[str, list[list[str | None]]] = {}
@@ -143,7 +145,18 @@ SELECT id,action_type,resource_type,resource_key,LEFT(COALESCE(summary,''),160),
                 "resource_key": r[3] or "", "summary": r[4] or "", "actor": r[5] or "",
                 "created_at": r[6],
             })
-        return {"nodes": nodes, "configs": configs, "ops": ops, "inbounds": inbounds, "hosts": hosts, "actions": actions}
+        settings = {
+            "phpmyadmin_enabled": "1" if sections.get("SETTINGS") and str(sections["SETTINGS"][0][0] or "0") in ("1", "true", "True") else "0",
+            "phpmyadmin_port": int(sections["SETTINGS"][0][1] or 2096)
+            if sections.get("SETTINGS") and str(sections["SETTINGS"][0][1] or "").isdigit() else 2096,
+            "phpmyadmin_path": (sections["SETTINGS"][0][2] or "/phpmyadmin/") if sections.get("SETTINGS") else "/phpmyadmin/",
+            "phpmyadmin_public_url": (sections["SETTINGS"][0][3] or "") if sections.get("SETTINGS") else "",
+            "phpmyadmin_login_mode": (sections["SETTINGS"][0][4] or "") if sections.get("SETTINGS") else "",
+        }
+        return {
+            "nodes": nodes, "configs": configs, "ops": ops, "inbounds": inbounds,
+            "hosts": hosts, "actions": actions, "settings": settings,
+        }
 
     # ---- nodes -----------------------------------------------------------
     def nodes(self) -> list[dict[str, Any]]:

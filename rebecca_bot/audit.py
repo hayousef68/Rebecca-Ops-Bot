@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from . import errors as errs
+from . import phpmyadmin as pma
 from . import runtime as rt
 from . import wireguard as wg
 from . import xray
@@ -38,6 +39,7 @@ class AuditReport:
     runtime: dict[int, dict[str, Any]] = field(default_factory=dict)
     matrix: dict[str, Any] = field(default_factory=dict)
     errors: list[Any] = field(default_factory=list)
+    phpmyadmin: dict[str, Any] = field(default_factory=dict)
 
     def add(self, f: Finding) -> None:
         self.findings.append(f)
@@ -155,6 +157,7 @@ def run_audit(
         snap_inbounds = snap["inbounds"]
         snap_hosts = snap["hosts"]
         snap_actions = snap["actions"]
+        snap_settings = snap.get("settings") or {}
     except Exception as exc:  # noqa: BLE001
         report.add(Finding("critical", "panel_unreachable", "پنل در دسترس نیست", str(exc), server="panel"))
         return report
@@ -171,6 +174,17 @@ def run_audit(
             report.add(Finding("critical", "servers_unreachable", "خطا در اتصال به سرورها", str(exc)))
             probes = {}
     report.probes = probes
+
+    # ---- phpMyAdmin embedded in the panel -------------------------------
+    try:
+        pma_data = pma.probe(cfg, ssh, snap_settings)
+        report.phpmyadmin = pma_data
+        for item in pma.findings(pma_data):
+            report.add(Finding(
+                item["severity"], item["code"], item["title"], item["detail"], server="panel"
+            ))
+    except Exception as exc:  # noqa: BLE001
+        report.add(Finding("warn", "phpmyadmin_probe_failed", "بررسی phpMyAdmin ناموفق بود", str(exc), server="panel"))
 
     # ---- panel-level node state -----------------------------------------
     for n in active_nodes:

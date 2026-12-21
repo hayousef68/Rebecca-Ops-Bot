@@ -3,6 +3,7 @@ from __future__ import annotations
 import html
 from typing import Any
 
+from . import phpmyadmin as pma
 from . import wireguard as wg
 
 
@@ -42,6 +43,54 @@ def format_errors(events: list[Any]) -> str:
     return "\n".join(lines)
 
 
+def format_phpmyadmin(data: dict[str, Any] | None) -> str:
+    d = data or {}
+    if not d:
+        return "ℹ️ هنوز بررسی phpMyAdmin انجام نشده است."
+    lines = ["🔐 <b>وضعیت phpMyAdmin پنل</b>", ""]
+    lines.append(f"• وضعیت در تنظیمات: <b>{'فعال' if d.get('enabled') else 'غیرفعال'}</b>")
+    lines.append(f"• پورت تنظیمشده: <code>{esc(d.get('port') or '-')}</code> | gateway: <code>{esc(d.get('gateway_port') or '-')}</code> | مسیر: <code>{esc(d.get('path') or '-')}</code>")
+
+    listeners = d.get("gateway_listeners") or d.get("listeners") or []
+    if listeners:
+        owners = ", ".join(
+            f"{l.get('process') or '?'}[pid={l.get('pid') or 0},unit={l.get('unit') or '-'}]"
+            for l in listeners[:4]
+        )
+        lines.append(f"• شنودکننده: ✅ <code>{esc(owners)}</code>")
+    else:
+        lines.append("• شنودکننده: ❌ پورتی یافت نشد")
+
+    services = d.get("services") or {}
+    active = [k for k, v in services.items() if v == "active"]
+    inactive = [f"{k}={v}" for k, v in services.items() if v != "active"]
+    lines.append(f"• سرویس‌های فعال: <code>{esc(', '.join(active) or '-')}</code>")
+    if inactive:
+        lines.append(f"• سرویس‌های غیرفعال: <code>{esc(', '.join(inactive))}</code>")
+
+    http = d.get("http") or {}
+    local = http.get("local") or {}
+    public = http.get("public") or {}
+    lines.append(f"• HTTP محلی: <code>{esc(local.get('code') or '-')}</code>")
+    if d.get("public_url"):
+        lines.append(f"• URL عمومی: <code>{esc(d.get('public_url'))}</code>")
+        lines.append(f"• HTTP عمومی: <code>{esc(public.get('code') or '-')}</code>")
+    if d.get("login_mode"):
+        lines.append(f"• حالت ورود: <code>{esc(d.get('login_mode'))}</code>")
+
+    items = pma.findings(d)
+    if items:
+        lines.append("\n⚠️ <b>نتیجه بررسی:</b>")
+        icon = {"critical": "🔴", "warn": "🟡", "info": "🔵"}
+        for item in items[:12]:
+            lines.append(f"{icon.get(item['severity'], '•')} {esc(item['title'])}")
+            if item.get("detail"):
+                lines.append(f"   <code>{esc(item['detail'][:180])}</code>")
+    else:
+        lines.append("\n✅ مشکلی در phpMyAdmin پیدا نشد.")
+    return "\n".join(lines)
+
+
 def format_heal(result: dict[str, Any], remaining: Any | None = None) -> str:
     lines = ["🩹 <b>نتیجه رفع خودکار</b>"]
     actions = result.get("actions") or []
@@ -68,6 +117,16 @@ def format_audit(report: Any) -> str:
         f"🔴 بحرانی: <b>{c.get('critical', 0)}</b> | 🟡 هشدار: <b>{c.get('warn', 0)}</b> | 🔵 اطلاع: <b>{c.get('info', 0)}</b>",
         "",
     ]
+    pma_data = getattr(report, "phpmyadmin", None)
+    if pma_data:
+        pma_bad = [f for f in report.findings if str(f.code).startswith("phpmyadmin_")]
+        pma_icon = "✅" if not pma_bad else "⚠️"
+        local_code = ((pma_data.get("http") or {}).get("local") or {}).get("code") or "-"
+        lines.append(
+            f"{pma_icon} phpMyAdmin: <b>{'فعال' if pma_data.get('enabled') else 'غیرفعال'}</b> | "
+            f"پورت <code>{esc(pma_data.get('port') or '-')}</code>/gateway <code>{esc(pma_data.get('gateway_port') or '-')}</code> | HTTP محلی <code>{esc(local_code)}</code>"
+        )
+        lines.append("")
     if not report.findings:
         lines.append("✅ هیچ مشکلی پیدا نشد.")
         return "\n".join(lines)

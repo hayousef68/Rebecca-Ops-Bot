@@ -5,7 +5,7 @@ import json
 import sys
 from pathlib import Path
 
-from . import fixer, formatting, heal, ops, wireguard
+from . import fixer, formatting, heal, ops, phpmyadmin, wireguard
 from .config import audit_settings, load_config
 
 
@@ -20,6 +20,7 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("nodes", help="list panel nodes")
     sub.add_parser("ports", help="show port matrix")
+    sub.add_parser("phpmyadmin", help="check embedded phpMyAdmin health")
     p_ob = sub.add_parser("outbounds", help="show node outbounds and routing")
     p_ob.add_argument("node_id", type=int)
 
@@ -60,6 +61,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "dedupe-tunnel":
         print("\n".join(fixer.dedupe_tunnel_ports(cfg, ssh, args.server_alias)))
+        return 0
+
+    if args.cmd == "phpmyadmin":
+        snap = panel.snapshot()
+        data = phpmyadmin.probe(cfg, ssh, snap.get("settings") or {})
+        print(formatting.format_phpmyadmin(data))
         return 0
 
     if args.cmd == "outbounds":

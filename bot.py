@@ -17,7 +17,7 @@ from telegram.ext import (
     filters,
 )
 
-from rebecca_bot import fixer, formatting, heal, ops, wireguard
+from rebecca_bot import fixer, formatting, heal, ops, phpmyadmin, wireguard
 from rebecca_bot.config import audit_settings, load_config
 from rebecca_bot.panel import PanelDB
 from rebecca_bot.ssh import SSHManager
@@ -74,6 +74,93 @@ async def _send_chunks(message, text: str, **kwargs):
         await message.reply_text(chunk, parse_mode=ParseMode.HTML, disable_web_page_preview=True, **kwargs)
 
 
+_PLAN_CODES: dict[str, set[str]] = {
+    "orphans": {"orphan_agent", "orphan_xray", "duplicate_listener"},
+    "stuck": {"stuck_operation", "node_revision_mismatch", "log_handler_not_found"},
+    "dedupe": {"tunnel_duplicate_ports", "tunnel_bind_errors", "log_tunnel_bind"},
+    "heal": {
+        "orphan_agent", "orphan_xray", "duplicate_listener",
+        "stuck_operation", "node_revision_mismatch", "log_handler_not_found",
+        "tunnel_duplicate_ports", "tunnel_bind_errors", "log_tunnel_bind",
+        "config_issue", "log_invalid_wireguard_key", "log_runtime_apply_failed", "log_config_repair",
+        "node_not_connected", "node_xray_not_running",
+        "log_xray_recovery", "log_xray_panic", "log_node_grpc", "log_xray_not_running",
+    },
+}
+_PLAN_CODES["safe"] = _PLAN_CODES["orphans"] | _PLAN_CODES["stuck"] | _PLAN_CODES["dedupe"]
+
+
+def _severity_icon(severity: str) -> str:
+    return {"critical": "🔴", "warn": "🟡", "info": "🔵"}.get(severity, "•")
+
+
+def _plan_for(report: Any, kind: str) -> list[str]:
+    """Build the exact, human-readable change list shown before confirmation."""
+    items: list[str] = []
+    seen: set[str] = set()
+    seen_codes: set[str] = set()
+    findings = list(getattr(report, "findings", []) or [])
+    wanted = _PLAN_CODES.get(kind, set())
+
+    def add(text: str) -> None:
+        if text not in seen:
+            seen.add(text)
+            items.append(text)
+
+    for f in findings:
+        if f.code not in wanted:
+            continue
+        seen_codes.add(f.code)
+        detail = str(f.detail or "").replace("\n", " ").strip()
+        add(f"{_severity_icon(f.severity)} {f.title}" + (f" — {detail[:110]}" if detail else ""))
+    if kind == "heal":
+        for f in findings:
+            if getattr(f, "fixable", False) and f.code not in seen_codes:
+                seen_codes.add(f.code)
+                add(f"🔧 {f.title}")
+
+    if kind == "safe":
+        add("🗂 بکاپ قبل از تغییر و بررسی مجدد پس از آن")
+    if kind == "heal":
+        add("🗂 بکاپ، اعتبارسنجی xray -test، ری استارت ایجنت در صورت نیاز و بررسی مجدد")
+    if kind in ("orphans", "safe"):
+        add("⛔️ فقط سرویس/پردازش‌های یتیم متوقف می‌شوند؛ نودهای فعال دستکاری نمی‌شوند")
+    if not items:
+        add("ℹ️ موردی برای تغییر پیدا نشد؛ فقط بررسی و بکاپ انجام می‌شود.")
+    if len(items) > 14:
+        items = items[:14] + [f"… و {len(items) - 14} مورد دیگر"]
+    return items
+
+
+def _plan_text(report: Any, kind: str) -> str:
+    lines = ["📋 <b>برنامه تغییرات (پیش از تأیید)</b>", ""]
+    for item in _plan_for(report, kind):
+        lines.append(f"• {formatting.esc(item)}")
+    lines.append("")
+    lines.append("⛔️ تا زمانی که دکمه تأیید را نزنید، هیچ تغییری اعمال نخواهد شد.")
+    return "\n".join(lines)
+
+
+def _confirm_kb(kind: str) -> InlineKeyboardMarkup:
+    if kind == "heal":
+        yes = "heal:yes"
+    else:
+        yes = f"fix:confirm:{kind}"
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("✅ بله، تأیید میکنم", callback_data=yes),
+        InlineKeyboardButton("❌ لغو", callback_data="cancelcb"),
+    ]])
+
+
+def _set_pending(context: ContextTypes.DEFAULT_TYPE, kind: str) -> None:
+    context.user_data["pending_change"] = {"kind": kind}
+
+
+def _has_pending(context: ContextTypes.DEFAULT_TYPE, kind: str) -> bool:
+    pending = context.user_data.get("pending_change") or {}
+    return pending.get("kind") == kind
+
+
 @restricted
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = (
@@ -86,11 +173,12 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/nodes — لیست نودهای پنل و ایجنت/Xray\n"
         "/ports — ماتریس پورت‌های سرور خارج و تانل ایران\n"
         "/inbounds — اینباندها و هاست‌های پنل\n"
+        "/phpmyadmin — بررسی phpMyAdmin داخل پنل (پورت، مسیر، سرویس‌ها، HTTP)\n"
         "/outbounds &lt;node_id&gt; — اوتباندها و روتینگ یک نود\n"
         "/fix — منوی رفع مشکلات (سرویس یتیم، پورت تکراری، عملیات گیرکرده، پورت تکراری تانل)\n"
         "/wg — افزودن نوت WireGuard به‌عنوان اوتباند و روت کردن یک پورت\n"
         "/cancel — لغو عملیات جاری\n\n"
-        "🔐 همه تغییرات با بکاپ انجام می‌شود."
+        "🔐 قبل از هر تغییر، لیست دقیق تغییرات نشان داده می‌شود و فقط بعد از تأیید شما اجرا می‌شود. بکاپ هم گرفته می‌شود."
     )
     await update.effective_message.reply_text(text, parse_mode=ParseMode.HTML)
 
@@ -141,7 +229,7 @@ async def cmd_audit(update: Update, context: ContextTypes.DEFAULT_TYPE):
     kb = InlineKeyboardMarkup(
         [
             [InlineKeyboardButton("🩹 رفع همه خطاهای قابل رفع (heal)", callback_data="heal:ask")],
-            [InlineKeyboardButton("🔧 رفع خودکار موارد ایمن", callback_data="fix:safe")],
+            [InlineKeyboardButton("🔧 رفع خودکار موارد ایمن", callback_data="fix:ask:safe")],
             [InlineKeyboardButton("🔄 بررسی مجدد", callback_data="reaudit")],
         ]
     )
@@ -178,17 +266,14 @@ async def cmd_heal(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"🩹 <b>آماده رفع خودکار</b>\n"
         f"🔴 بحرانی: {c.get('critical', 0)} | 🟡 هشدار: {c.get('warn', 0)}\n"
         f"موارد قابل رفع خودکار: <b>{len(fixable)}</b>\n"
-        f"خطاهای لاگ شناسایی‌شده: <b>{len(report.errors)}</b>\n\n"
-        "ابتدا بکاپ گرفته می‌شود، کانفیگ‌ها اعتبارسنجی می‌شوند و سپس رفع انجام می‌شود. ادامه؟",
+        f"خطاهای لاگ شناسایی‌شده: <b>{len(report.errors)}</b>",
         parse_mode=ParseMode.HTML,
-        reply_markup=InlineKeyboardMarkup(
-            [
-                [
-                    InlineKeyboardButton("✅ بله، رفع کن", callback_data="heal:yes"),
-                    InlineKeyboardButton("❌ لغو", callback_data="heal:no"),
-                ]
-            ]
-        ),
+    )
+    await _send_chunks(update.effective_message, _plan_text(report, "heal"))
+    _set_pending(context, "heal")
+    await update.effective_message.reply_text(
+        "آیا این برنامه تغییرات را تأیید میکنید؟",
+        reply_markup=_confirm_kb("heal"),
     )
 
 
@@ -225,6 +310,20 @@ async def cmd_inbounds(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 @restricted
+async def cmd_phpmyadmin(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = await update.effective_message.reply_text("⏳ در حال بررسی phpMyAdmin پنل...")
+    cfg = context.application.bot_data["cfg"]
+    ssh, panel = _ctx(cfg)
+    try:
+        snap = await asyncio.to_thread(panel.snapshot)
+        data = await asyncio.to_thread(phpmyadmin.probe, cfg, ssh, snap.get("settings") or {})
+    except Exception as exc:  # noqa: BLE001
+        await msg.edit_text(f"❌ خطا: {formatting.esc(str(exc))[:800]}", parse_mode=ParseMode.HTML)
+        return
+    await _send_chunks(msg, formatting.format_phpmyadmin(data))
+
+
+@restricted
 async def cmd_outbounds(update: Update, context: ContextTypes.DEFAULT_TYPE):
     cfg = context.application.bot_data["cfg"]
     args = context.args or []
@@ -248,13 +347,15 @@ async def cmd_fix(update: Update, context: ContextTypes.DEFAULT_TYPE):
     kb = InlineKeyboardMarkup(
         [
             [InlineKeyboardButton("🩹 رفع کامل خطاهای شناسایی‌شده (heal)", callback_data="heal:ask")],
-            [InlineKeyboardButton("🔧 همه موارد ایمن", callback_data="fix:safe")],
-            [InlineKeyboardButton("🧹 سرویس‌های یتیم / Xray اضافه", callback_data="fix:orphans")],
-            [InlineKeyboardButton("⏳ عملیات گیرکرده نودها", callback_data="fix:stuck")],
-            [InlineKeyboardButton("🔢 حذف پورت تکراری از کانفیگ تونل", callback_data="fix:dedupe")],
+            [InlineKeyboardButton("🔧 همه موارد ایمن", callback_data="fix:ask:safe")],
+            [InlineKeyboardButton("🧹 سرویس‌های یتیم / Xray اضافه", callback_data="fix:ask:orphans")],
+            [InlineKeyboardButton("⏳ عملیات گیرکرده نودها", callback_data="fix:ask:stuck")],
+            [InlineKeyboardButton("🔢 حذف پورت تکراری از کانفیگ تونل", callback_data="fix:ask:dedupe")],
         ]
     )
-    await update.effective_message.reply_text("کدام رفع مشکل اجرا شود؟", reply_markup=kb)
+    await update.effective_message.reply_text(
+        "کدام رفع مشکل اجرا شود؟ قبل از اجرا لیست دقیق تغییرات نشان داده می‌شود.", reply_markup=kb
+    )
 
 
 async def _run_fix(update: Update, context: ContextTypes.DEFAULT_TYPE, kind: str):
@@ -292,24 +393,29 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if data == "heal:ask":
-        await query.message.reply_text(
-            "🩹 خطاهای شناسایی‌شده بررسی و موارد قابل رفع خودکار (سرویس یتیم، پورت تکراری، عملیات گیرکرده، کانفیگ/کلید خراب Xray، ری‌استارت ایجنت) انجام می‌شود.\nادامه؟",
-            reply_markup=InlineKeyboardMarkup(
-                [
-                    [
-                        InlineKeyboardButton("✅ بله، رفع کن", callback_data="heal:yes"),
-                        InlineKeyboardButton("❌ لغو", callback_data="heal:no"),
-                    ]
-                ]
-            ),
-        )
+        report = await _run_report(context, check_runtime=True)
+        context.application.bot_data.setdefault("reports", {})[update.effective_chat.id] = report
+        await _send_chunks(query.message, _plan_text(report, "heal"))
+        _set_pending(context, "heal")
+        await query.message.reply_text("آیا این برنامه تغییرات را تأیید میکنید؟", reply_markup=_confirm_kb("heal"))
         return
 
     if data == "heal:no":
+        context.user_data.pop("pending_change", None)
         await query.message.reply_text("لغو شد.")
         return
 
     if data == "heal:yes":
+        if not _has_pending(context, "heal"):
+            await query.message.reply_text(
+                "ابتدا برنامه تغییرات را ببینید:",
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton("📋 نمایش برنامه تغییرات", callback_data="heal:ask"),
+                    InlineKeyboardButton("❌ لغو", callback_data="cancelcb"),
+                ]]),
+            )
+            return
+        context.user_data.pop("pending_change", None)
         await query.message.reply_text("⏳ در حال رفع خودکار... این ممکن است چند ثانیه طول بکشد.")
         report = context.application.bot_data.get("reports", {}).get(update.effective_chat.id)
         if report is None:
@@ -322,32 +428,43 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await _send_chunks(query.message, text)
         return
 
-    if data.startswith("fix:"):
-        kind = data.split(":", 1)[1]
-        if kind == "safe":
-            await query.message.reply_text("⏳ در حال اجرای رفع‌های ایمن...")
-            lines = await _run_fix(update, context, kind)
-            await _send_chunks(query.message, "🔧 <b>نتیجه رفع خودکار</b>\n" + "\n".join(f"• {formatting.esc(x)}" for x in lines))
+    if data.startswith("fix:") and not data.startswith("fix:confirm:"):
+        parts = data.split(":")
+        kind = parts[2] if len(parts) > 2 and parts[1] == "ask" else (parts[1] if len(parts) > 1 else "")
+        if kind not in ("safe", "orphans", "stuck", "dedupe"):
+            await query.message.reply_text("نوع رفع نامعتبر است.")
             return
-        kb = InlineKeyboardMarkup(
-            [
-                [
-                    InlineKeyboardButton("✅ بله، انجام بده", callback_data=f"confirmfix:{kind}"),
-                    InlineKeyboardButton("❌ لغو", callback_data="cancelcb"),
-                ]
-            ]
-        )
-        await query.message.reply_text(f"اجرای «{formatting.esc(kind)}» تأیید می‌کنید؟", reply_markup=kb)
+        report = context.application.bot_data.get("reports", {}).get(update.effective_chat.id)
+        if report is None:
+            report = await _run_report(context, check_runtime=False)
+            context.application.bot_data.setdefault("reports", {})[update.effective_chat.id] = report
+        await _send_chunks(query.message, _plan_text(report, kind))
+        _set_pending(context, kind)
+        await query.message.reply_text("آیا این برنامه تغییرات را تأیید میکنید؟", reply_markup=_confirm_kb(kind))
         return
 
-    if data.startswith("confirmfix:"):
-        kind = data.split(":", 1)[1]
+    if data.startswith("fix:confirm:"):
+        kind = data.split(":", 2)[-1]
+        if kind not in ("safe", "orphans", "stuck", "dedupe"):
+            await query.message.reply_text("نوع رفع نامعتبر است.")
+            return
+        if not _has_pending(context, kind):
+            await query.message.reply_text(
+                "ابتدا برنامه تغییرات را ببینید:",
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton("📋 نمایش برنامه تغییرات", callback_data=f"fix:ask:{kind}"),
+                    InlineKeyboardButton("❌ لغو", callback_data="cancelcb"),
+                ]]),
+            )
+            return
+        context.user_data.pop("pending_change", None)
         await query.message.reply_text("⏳ در حال اجرا...")
         lines = await _run_fix(update, context, kind)
         await _send_chunks(query.message, "🔧 <b>نتیجه</b>\n" + "\n".join(f"• {formatting.esc(x)}" for x in lines))
         return
 
     if data == "cancelcb":
+        context.user_data.pop("pending_change", None)
         await query.message.reply_text("لغو شد.")
         return
 
@@ -554,6 +671,7 @@ def main() -> None:
     app.add_handler(CommandHandler("nodes", cmd_nodes))
     app.add_handler(CommandHandler("ports", cmd_ports))
     app.add_handler(CommandHandler("inbounds", cmd_inbounds))
+    app.add_handler(CommandHandler("phpmyadmin", cmd_phpmyadmin))
     app.add_handler(CommandHandler("outbounds", cmd_outbounds))
     app.add_handler(CommandHandler("fix", cmd_fix))
 

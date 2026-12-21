@@ -2,7 +2,7 @@
 
 ربات تلگرامی برای بررسی و رفع خودکار مشکلات **پنل Rebecca**، **سرورهای خارج/ایران**، **تانل‌های Backpack (xdi)** و **Xray**؛ به‌همراه ابزار افزودن استاندارد نوت **WireGuard** به‌عنوان اوتباند روی نود دلخواه و روت کردن پورت مشخص به آن.
 
-> همه تغییرات ابتدا بکاپ می‌گیرند، کانفیگ Xray با `xray run -test` اعتبارسنجی می‌شود و سپس در دیتابیس پنل اعمال می‌شود.
+> قبل از هر تغییری، ربات لیست دقیق تغییرات را در تلگرام نشان میدهد و فقط بعد از تأیید شما اجرا میکند. همه تغییرات ابتدا بکاپ میگیرند، کانفیگ Xray با `xray run -test` اعتبارسنجی میشود و سپس در دیتابیس پنل اعمال میشود.
 
 ---
 
@@ -49,6 +49,7 @@ sudo rebecca-ops-bot follow          # لاگ زنده (Ctrl+C برای خروج
 sudo rebecca-ops-bot config          # ویرایش config.json
 sudo rebecca-ops-bot audit           # بررسی کامل از خط فرمان
 sudo rebecca-ops-bot errors          # خطاهای لاگ‌ها از خط فرمان
+sudo rebecca-ops-bot phpmyadmin      # بررسی phpMyAdmin پنل
 sudo rebecca-ops-bot heal            # رفع خودکار از خط فرمان
 sudo rebecca-ops-bot test            # اجرای تست‌ها
 sudo rebecca-ops-bot version         # نسخه نصب‌شده
@@ -90,6 +91,7 @@ sudo cp /opt/rebecca-ops-bot/config.json /root/rebecca-ops-bot-config-backup.jso
 - **Xray:** اعتبارسنجی JSON، کلیدهای WireGuard (طول و base64 صحیح بودن)، ارجاع‌های روتینگ به اینباند/اوتباند ناموجود، روتینگ تکراری، مقایسه اینباند/اوتباند کانفیگ با `xray api lsi/lso` (تشخیص handler بارگذاری‌نشده مثل `Xhandler not found`).
 - **تانل:** وضعیت سرویس `backpack`، پورت‌های کانفیگ در برابر پورت‌های شنودشده، پورت‌های تکراری در کانفیگ، پورت‌های فورواردشده‌ای که سمت خارج شنود ندارند، پورت‌های Xray خارج که فوروارد نشده‌اند، خطای `cannot bind`، رویدادهای `still not answering`، خطای هندشیک (`handshake did not complete`) و **عدم تطابق کانفیگ dial ایران با listen خارج** (پورت/توکن).
 - **پنل/اینباند:** اینباندهای جدول پنل که در کانفیگ نودهای فعال نیستند، هاست‌های یتیم، و اینباندهای کانفیگ که در جدول پنل نیستند.
+- **phpMyAdmin داخلی:** خواندن تنظیمات `phpmyadmin_*` از جدول `settings` پنل (بدون نمایش رمز)، بررسی فعال بودن، مسیر، پورت gateway واقعی پنل، وجود فایلهای `/usr/share/phpmyadmin` و سوکت php-fpm، سرویسهای `mysql/mariadb`/`php*-fpm`/`rebecca-server` و پاسخ HTTP محلی و عمومی (`/api/settings/phpmyadmin/embed/`). فیلد `phpmyadmin_port` در Rebecca فعلی فقط metadata است و phpMyAdmin از طریق gateway پنل سرو میشود؛ ربات این را بهعنوان اطلاع گزارش میدهد، نه خطا. رمزها و پارامترهای حساس URL هرگز نمایش داده نمیشوند.
 - **خطاهای واقعی لاگ‌ها:** اسکن لاگ‌های ۲۴ ساعت اخیر `rebecca`، `rebecca-webapp`، `rebecca-bot`، ایجنت‌های نود (`asli2`، `nod3354` و...)، `backpack`، `dmesg` و `node_operations` پنل. خطاها دسته‌بندی می‌شوند: کلید نامعتبر WireGuard، `runtime topology apply failed`، `handler not found`، `xray recovery gave up`، `panic`، خطای هندشیک/قطع تانل، `cannot bind`، `node gRPC dial failed`، خطای شبکه ربات تلگرام پنل، خطای دیتابیس و OOM.
 
 ### رفع مشکلات (`/fix` و `/heal`)
@@ -102,7 +104,8 @@ sudo cp /opt/rebecca-ops-bot/config.json /root/rebecca-ops-bot-config-backup.jso
   - مواردی که نیاز به تصمیم انسان دارند (مثل عدم تطابق پورت/توکن دو سر تانل یا خطای شبکه گذرای تلگرام پنل) در بخش «نیاز به بررسی دستی» گزارش می‌شوند و ربات خودسرانه تغییرشان نمی‌دهد.
   - در پایان، بررسی کامل دوباره اجرا و وضعیت قبل/بعد گزارش می‌شود.
 - **`/errors`:** فقط نمایش خطاهای واقعی لاگ‌ها با تعداد تکرار و آخرین خط، بدون تغییر چیزی.
-- تمام رفع‌ها با تأیید تلگرامی، بکاپ و اعتبارسنجی `xray run -test` انجام می‌شود.
+- تمام رفع‌ها با نمایش برنامه تغییرات، تأیید تلگرامی، بکاپ و اعتبارسنجی `xray run -test` انجام می‌شود. دکمه «بله» تنها بعد از نمایش لیست تغییرات معتبر است؛ بدون تأیید، ربات دوباره لیست را نشان می‌دهد و هیچ کاری انجام نم‌دهد.
+- **`/phpmyadmin`:** وضعیت کامل phpMyAdmin داخلی پنل را بدون نمایش رمزها نشان می‌دهد.
 
 ### نوت WireGuard (`/wg`)
 1. نوت را به‌صورت متن یا فایل `.conf` بفرستید.
@@ -210,6 +213,7 @@ journalctl -u rebecca-ops-bot -f
 | `/nodes` | لیست نودها + ایجنت/Xray هر نود |
 | `/ports` | ماتریس پورت‌های Xray خارج و کانفیگ/شنود تانل ایران |
 | `/inbounds` | اینباندها و هاست‌های پنل |
+| `/phpmyadmin` | بررسی phpMyAdmin داخلی پنل (پورت، مسیر، سرویسها، HTTP محلی/عمومی بدون نمایش رمز) |
 | `/outbounds 19` | اوتباندها و قوانین روتینگ نود |
 | `/fix` | منوی رفع مشکل با تأیید |
 | `/wg` | افزودن نوت WireGuard (متن یا فایل) به نود و روت پورت |
@@ -223,6 +227,7 @@ journalctl -u rebecca-ops-bot -f
 python -m rebecca_bot.cli audit            # گزارش متنی
 python -m rebecca_bot.cli audit --json     # گزارش JSON
 python -m rebecca_bot.cli errors           # خطاهای لاگ‌ها
+python -m rebecca_bot.cli phpmyadmin     # بررسی phpMyAdmin پنل
 python -m rebecca_bot.cli heal             # شناسایی و رفع خودکار
 python -m rebecca_bot.cli nodes
 python -m rebecca_bot.cli ports
@@ -242,6 +247,7 @@ python -m rebecca_bot.cli dedupe-tunnel ir1
 - **نود حذف‌شده:** ردیف‌های `deleted` در جدول `nodes` باقی می‌مانند؛ مهم این است که سرویس/پردازش متناظرشان روی سرور خاموش باشد. ربات همین را بررسی و رفع می‌کند.
 - **تشخیص ایجنت یتیم:** ایجنت `rebecca-node` با پورت گوش‌دادنش (`nodes.port`) به نود فعال نسبت داده می‌شود؛ اگر پورت آن در نودهای فعال نباشد، یتیم محسوب و متوقف می‌شود.
 - **بکاپ‌ها:** قبل از هر تغییر کانفیگ، نسخه قبلی هم در `backups/` کنار ربات و هم در `/root/backups/opsbot/` روی سرور نود ذخیره می‌شود.
+- **تأیید قبل از تغییر:** در ربات، `/heal` و تمام گزینههای `/fix` ابتدا لیست دقیق تغییرات را نشان میدهند و تنها دکمه تأیید همان لیست تغییرات را اجرا میکند. دکمههای قدیمی بدون مشاهده لیست معتبر نیستند و ربات دوباره لیست را نشان میدهد.
 - **عدم دسترسی:** فقط آیدی‌های داخل `allowed_user_ids` پاسخ می‌گیرند.
 
 ---
@@ -258,6 +264,7 @@ rebecca-ops-bot/
 │   ├── ssh.py                # اجرای دستور/اسکریپت روی سرورها با paramiko
 │   ├── remote_probe.py       # جمع‌آوری اطلاعات زنده سرور (ss/ps/systemd/backpack logs)
 │   ├── panel.py              # کوئری‌های دیتابیس پنل از طریق SSH + mysql
+│   ├── phpmyadmin.py        # بررسی phpMyAdmin داخلی پنل بدون نمایش رمزها
 │   ├── runtime.py            # نگاشت نود ↔ ایجنت ↔ Xray و تشخیص یتیم‌ها
 │   ├── xray.py               # API زنده (lsi/lso) و اعتبارسنجی کانفیگ
 │   ├── wireguard.py          # پارس نوت، ساخت اوتباند، روتینگ، بررسی کلیدها
@@ -270,6 +277,7 @@ rebecca-ops-bot/
 │   └── cli.py                # رابط خط فرمان
 ├── tests/test_wireguard.py
 ├── tests/test_errors.py
+├── tests/test_phpmyadmin.py
 ├── scripts/
 │   ├── install.sh            # نصب یک‌خطی
 │   ├── update.sh             # آپدیت یک‌خطی
