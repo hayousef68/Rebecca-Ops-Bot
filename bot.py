@@ -6,7 +6,7 @@ import traceback
 from typing import Any
 
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.constants import ParseMode
+from telegram.constants import ChatAction, ParseMode
 from telegram.error import BadRequest
 from telegram.ext import (
     Application,
@@ -18,8 +18,8 @@ from telegram.ext import (
     filters,
 )
 
-from rebecca_bot import fixer, formatting, heal, ops, phpmyadmin, settings_ui, wireguard
-from rebecca_bot.config import audit_settings, is_panel_configured, load_config
+from rebecca_bot import ai_agent, fixer, formatting, heal, ops, phpmyadmin, settings_ui, wireguard
+from rebecca_bot.config import ai_settings, audit_settings, is_ai_configured, is_panel_configured, load_config
 from rebecca_bot.panel import PanelDB
 from rebecca_bot.ssh import SSHManager
 
@@ -119,14 +119,19 @@ def _render_main_menu(cfg: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
     n_foreign = sum(1 for s in servers.values() if s.get("role") == "foreign")
     n_iran = sum(1 for s in servers.values() if s.get("role") == "iran")
 
+    ai_status = f"✅ فعال ({formatting.esc(ai_settings(cfg)['model'])})" if is_ai_configured(cfg) else "⚠️ تنظیم نشده"
     text = (
         "🤖 <b>ربات مدیریت سرور، تانل و پنل Rebecca</b>\n\n"
         f"🏛 <b>پنل:</b> {panel_status}\n"
-        f"🖥 <b>سرورها:</b> {len(servers)} عدد ({n_foreign} خارج 🌍 | {n_iran} ایران 🇮🇷)\n\n"
+        f"🖥 <b>سرورها:</b> {len(servers)} عدد ({n_foreign} خارج 🌍 | {n_iran} ایران 🇮🇷)\n"
+        f"💬 <b>دستیار هوشمند AI:</b> {ai_status}\n\n"
         "🔐 <i>قبل از هر تغییر، لیست دقیق تغییرات نمایش داده می‌شود و فقط پس از تأیید شما اجرا خواهد شد.</i>\n\n"
         "یکی از گزینه‌های زیر را انتخاب کنید:"
     )
     kb = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("💬 دستیار هوشمند (چت و عیب‌یابی AI)", callback_data="menu:ai"),
+        ],
         [
             InlineKeyboardButton("🔍 بررسی کامل (Audit)", callback_data="menu:audit"),
             InlineKeyboardButton("📊 وضعیت سریع", callback_data="menu:status"),
@@ -248,6 +253,7 @@ def _has_pending(context: ContextTypes.DEFAULT_TYPE, kind: str) -> bool:
 @restricted
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.pop("cfg_step", None)
+    context.user_data["ai_mode"] = False
     cfg = context.application.bot_data["cfg"]
     text, kb = _render_main_menu(cfg)
     await update.effective_message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
@@ -265,6 +271,7 @@ async def cmd_settings(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.pop("cfg_step", None)
     context.user_data.pop("pending_change", None)
+    context.user_data["ai_mode"] = False
     cfg = context.application.bot_data["cfg"]
     text, kb = _render_main_menu(cfg)
     await update.effective_message.reply_text("عملیات لغو شد.\n\n" + text, parse_mode=ParseMode.HTML, reply_markup=kb)
@@ -521,6 +528,62 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
         return
 
+    if data == "menu:ai":
+        if not await _enter_ai_mode(update, context):
+            return
+        ai_cfg = ai_settings(cfg)
+        await query.message.reply_text(
+            "💬 <b>حالت چت با دستیار هوشمند AI فعال شد</b>\n"
+            f"🧠 مدل فعال: <code>{formatting.esc(ai_cfg['model'])}</code>\n\n"
+            "مشکل پنل، نودها، تانل یا سرور را به فارسی بنویسید تا خودش بررسی کند و راه‌حل را با تأیید شما اجرا کند.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_ai_footer_kb(),
+        )
+        return
+
+    if data == "ai:clear":
+        context.user_data["ai_history"] = []
+        context.user_data["ai_pending"] = {}
+        await query.message.reply_text("🧹 حافظه گفتگوی AI پاک شد. می‌توانید سوال جدید بپرسید.", reply_markup=_ai_footer_kb())
+        return
+
+    if data == "ai:exit":
+        context.user_data["ai_mode"] = False
+        text, kb = _render_main_menu(cfg)
+        await query.message.reply_text("از حالت چت AI خارج شدید.\n\n" + text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        return
+
+    if data.startswith("ai:reject:"):
+        aid = data.split(":", 2)[2]
+        act = (context.user_data.get("ai_pending") or {}).pop(aid, None)
+        label = act.label if act else aid
+        await query.message.reply_text(f"❌ اقدام لغو شد: {formatting.esc(label)}", parse_mode=ParseMode.HTML, reply_markup=_ai_footer_kb())
+        return
+
+    if data.startswith("ai:exec:"):
+        aid = data.split(":", 2)[2]
+        act = (context.user_data.get("ai_pending") or {}).pop(aid, None)
+        if not act:
+            await query.message.reply_text("⚠️ این اقدام قبلاً اجرا یا منقضی شده است.", reply_markup=_ai_footer_kb())
+            return
+        wait = await query.message.reply_text(f"⏳ در حال اجرا: <b>{formatting.esc(act.label)}</b> ...", parse_mode=ParseMode.HTML)
+        ssh, panel = _ctx(cfg)
+        try:
+            out_html = await asyncio.to_thread(ai_agent.execute_pending_action, act, cfg, ssh, panel)
+        except Exception as exc:  # noqa: BLE001
+            await wait.edit_text(
+                f"❌ <b>اجرا ناموفق بود:</b>\n<code>{formatting.esc(str(exc))[:1400]}</code>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=_ai_footer_kb(),
+            )
+            return
+        # Feed result summary back into AI history so follow-up questions know what happened
+        history = context.user_data.setdefault("ai_history", [])
+        history.append({"role": "assistant", "content": f"[نتیجه اجرای تأییدشده '{act.label}']:\n{out_html[:1500]}"})
+        await wait.delete()
+        await _send_chunks(query.message, out_html, reply_markup=_ai_footer_kb())
+        return
+
     if data == "menu:audit":
         await cmd_audit(update, context)
         return
@@ -663,9 +726,140 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     return
 
 
+
+def _ai_footer_kb(proposals: list[ai_agent.PendingAction] | None = None) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    for act in proposals or []:
+        warn = "⚠️ " if act.dangerous else ""
+        rows.append([
+            InlineKeyboardButton(f"✅ تأیید و اجرا: {warn}{act.label}"[:60], callback_data=f"ai:exec:{act.action_id}"),
+            InlineKeyboardButton("❌ لغو", callback_data=f"ai:reject:{act.action_id}"),
+        ])
+    rows.append([
+        InlineKeyboardButton("🧹 پاک کردن حافظه چت", callback_data="ai:clear"),
+        InlineKeyboardButton("🚪 خروج به منوی اصلی", callback_data="ai:exit"),
+    ])
+    return InlineKeyboardMarkup(rows)
+
+
+async def _enter_ai_mode(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    cfg = context.application.bot_data["cfg"]
+    if not is_ai_configured(cfg):
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🤖 تنظیمات چت‌بات هوش مصنوعی", callback_data="cfg:ai")],
+            [InlineKeyboardButton("🏠 منوی اصلی", callback_data="menu:home")],
+        ])
+        await update.effective_message.reply_text(
+            "⚠️ <b>چت‌بات هوش مصنوعی هنوز تنظیم نشده است.</b>\n\n"
+            "از دکمه زیر سرویس (Gemini یا AvalAI / OpenAI) و کلید API را وارد کنید:",
+            parse_mode=ParseMode.HTML,
+            reply_markup=kb,
+        )
+        return False
+    context.user_data.pop("cfg_step", None)
+    context.user_data["ai_mode"] = True
+    return True
+
+
+async def _run_ai_turn(update: Update, context: ContextTypes.DEFAULT_TYPE, user_text: str) -> None:
+    cfg = context.application.bot_data["cfg"]
+    msg = update.effective_message
+    try:
+        await context.bot.send_chat_action(chat_id=update.effective_chat.id, action=ChatAction.TYPING)
+    except Exception:  # noqa: BLE001
+        pass
+    wait_msg = await msg.reply_text("🤖 در حال بررسی وضعیت و تحلیل مشکل...")
+    history = context.user_data.setdefault("ai_history", [])
+    ssh, panel = _ctx(cfg)
+    try:
+        res = await asyncio.to_thread(ai_agent.chat, cfg, ssh, panel, history, user_text)
+    except Exception as exc:  # noqa: BLE001
+        await wait_msg.edit_text(
+            f"❌ <b>خطا در ارتباط با هوش مصنوعی:</b>\n<code>{formatting.esc(str(exc))[:1200]}</code>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_ai_footer_kb(),
+        )
+        return
+
+    # Save sliding history
+    max_h = ai_settings(cfg)["max_history"]
+    history.append({"role": "user", "content": user_text})
+    history.append({"role": "assistant", "content": res.reply})
+    if len(history) > max_h:
+        del history[:-max_h]
+
+    # Store pending proposals
+    pending_map = context.user_data.setdefault("ai_pending", {})
+    for act in res.proposals:
+        pending_map[act.action_id] = act
+
+    header = ""
+    if res.tools_used:
+        uniq = list(dict.fromkeys(res.tools_used))
+        header = f"<i>🛠 ابزارهای استفاده‌شده: {formatting.esc(', '.join(uniq))}</i>\n\n"
+
+    extra_proposals = ""
+    if res.proposals:
+        lines = ["\n\n📋 <b>اقدامات پیشنهادی (منتظر تأیید شما):</b>"]
+        for act in res.proposals:
+            danger = " ⚠️ <b>(دستور حساس)</b>" if act.dangerous else ""
+            lines.append(f"• <b>{formatting.esc(act.label)}</b>{danger}\n  <code>{formatting.esc(act.summary[:320])}</code>")
+        extra_proposals = "\n".join(lines)
+
+    full_text = header + res.reply + extra_proposals
+    kb = _ai_footer_kb(res.proposals)
+    chunks = formatting.split_text(full_text)
+    try:
+        await wait_msg.edit_text(
+            chunks[0],
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+            reply_markup=kb if len(chunks) == 1 else None,
+        )
+    except BadRequest:
+        await wait_msg.edit_text(
+            formatting.esc(chunks[0]),
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+            reply_markup=kb if len(chunks) == 1 else None,
+        )
+    for idx, ch in enumerate(chunks[1:], start=1):
+        rm = kb if idx == len(chunks) - 1 else None
+        try:
+            await msg.reply_text(ch, parse_mode=ParseMode.HTML, disable_web_page_preview=True, reply_markup=rm)
+        except BadRequest:
+            await msg.reply_text(formatting.esc(ch), parse_mode=ParseMode.HTML, disable_web_page_preview=True, reply_markup=rm)
+
+
+@restricted
+async def cmd_ai(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await _enter_ai_mode(update, context):
+        return
+    prompt = " ".join(context.args or []).strip()
+    if prompt:
+        await _run_ai_turn(update, context, prompt)
+        return
+    ai_cfg = ai_settings(context.application.bot_data["cfg"])
+    await update.effective_message.reply_text(
+        "💬 <b>حالت چت با دستیار هوشمند AI فعال شد</b>\n"
+        f"🧠 مدل فعال: <code>{formatting.esc(ai_cfg['model'])}</code>\n\n"
+        "مشکل پنل، نودها، تانل یا سرور را به فارسی بنویسید تا خودش بررسی کند و راه‌حل را آماده تأیید شما کند.\n\n"
+        "<i>مثال‌ها:</i>\n"
+        "• «کل وضعیت پنل و سرورها رو چک کن ببین چه خطایی داریم»\n"
+        "• «چرا پورت ۱۲۱۲ روی ایران وصل نمیشه؟»\n"
+        "• «لاگ‌های نود آلمان رو بخون و اگه مشکل داره حلش کن»",
+        parse_mode=ParseMode.HTML,
+        reply_markup=_ai_footer_kb(),
+    )
+
+
 @restricted
 async def on_settings_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await settings_ui.handle_settings_text(update, context, _reset_cache)
+    handled = await settings_ui.handle_settings_text(update, context, _reset_cache)
+    if handled:
+        return
+    if context.user_data.get('ai_mode') and update.effective_message and update.effective_message.text:
+        await _run_ai_turn(update, context, update.effective_message.text.strip())
 
 
 # ---------------- WireGuard conversation ----------------
@@ -859,6 +1053,7 @@ async def _post_init(app: Application) -> None:
     try:
         await app.bot.set_my_commands([
             BotCommand("start", "منوی اصلی ربات"),
+            BotCommand("ai", "چت با دستیار هوشمند عیب‌یابی"),
             BotCommand("settings", "تنظیمات پنل، سرورها و رمزها"),
             BotCommand("audit", "بررسی کامل پنل، نودها، تانل و Xray"),
             BotCommand("status", "خلاصه سریع وضعیت"),
@@ -890,6 +1085,7 @@ def main() -> None:
 
     app.add_handler(CommandHandler(["start", "help", "menu"], cmd_start))
     app.add_handler(CommandHandler("settings", cmd_settings))
+    app.add_handler(CommandHandler("ai", cmd_ai))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("audit", cmd_audit))
     app.add_handler(CommandHandler("errors", cmd_errors))
