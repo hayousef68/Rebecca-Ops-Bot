@@ -682,28 +682,61 @@ async def handle_settings_callback(
         return True
 
     if data.startswith("cfg:ai:preset:"):
-        _clear_step(context)
         preset = data.split(":", 3)[3]
-        ai = cfg.setdefault("ai", {})
-        if preset == "gemini":
-            ai["provider"] = "gemini"
-            ai["base_url"] = ""
-            ai["model"] = "gemini-2.5-flash"
-        elif preset == "avalai":
-            ai["provider"] = "openai"
-            ai["base_url"] = "https://api.avalai.ir/v1"
-            ai["model"] = "gpt-4o-mini"
-        elif preset == "openai":
-            ai["provider"] = "openai"
-            ai["base_url"] = "https://api.openai.com/v1"
-            ai["model"] = "gpt-4o-mini"
-        elif preset == "openrouter":
-            ai["provider"] = "openai"
-            ai["base_url"] = "https://openrouter.ai/api/v1"
-            ai["model"] = "google/gemini-2.5-flash"
-        _save_and_reset(cfg, context, reset_cache)
-        text, kb = render_ai_menu(cfg)
-        await _edit_or_reply(update, f"✅ پروفایل <b>{formatting.esc(preset)}</b> تنظیم شد. حالا API Key را وارد کنید.\n\n" + text, kb)
+        presets_meta = {
+            "gemini": {
+                "title": "✨ Google Gemini",
+                "provider": "gemini",
+                "base_url": "",
+                "model": "gemini-3.5-flash-lite",
+                "key_hint": "کلید دریافتی از aistudio.google.com/apikey (با AQ. یا AIza شروع می‌شود)",
+            },
+            "avalai": {
+                "title": "🇮🇷 AvalAI",
+                "provider": "openai",
+                "base_url": "https://api.avalai.ir/v1",
+                "model": "gpt-4o-mini",
+                "key_hint": "کلید دریافتی از پنل avalai.ir (با sk- شروع می‌شود)",
+            },
+            "openai": {
+                "title": "🌐 OpenAI",
+                "provider": "openai",
+                "base_url": "https://api.openai.com/v1",
+                "model": "gpt-4o-mini",
+                "key_hint": "کلید دریافتی از platform.openai.com (با sk- شروع می‌شود)",
+            },
+            "openrouter": {
+                "title": "🔀 OpenRouter",
+                "provider": "openai",
+                "base_url": "https://openrouter.ai/api/v1",
+                "model": "google/gemini-3.5-flash-lite",
+                "key_hint": "کلید دریافتی از openrouter.ai/keys (با sk-or- شروع می‌شود)",
+            },
+        }
+        meta = presets_meta.get(preset)
+        if not meta:
+            return True
+        total_steps = 2 if meta["provider"] == "gemini" else 3
+        context.user_data["cfg_step"] = {
+            "kind": "ai_wizard",
+            "stage": "api_key",
+            "draft": {
+                "preset": preset,
+                "title": meta["title"],
+                "provider": meta["provider"],
+                "default_model": meta["model"],
+                "default_base_url": meta["base_url"],
+                "total_steps": total_steps,
+            },
+        }
+        await _edit_or_reply(
+            update,
+            f"⚡ <b>راه‌اندازی {meta['title']} (مرحله ۱ از {total_steps})</b>\n\n"
+            f"🔑 لطفاً <b>API Key</b> مربوط به {meta['title']} را بفرستید:\n"
+            f"<i>{meta['key_hint']}</i>\n"
+            "<i>(پیام کلید شما پس از ثبت برای امنیت خودکار حذف می‌شود؛ تا پایان مراحل، تنظیمات قبلی تغییر نمی‌کند)</i>",
+            _cancel_kb("cfg:ai"),
+        )
         return True
 
     if data == "cfg:ai:toggle_ssh":
@@ -719,7 +752,7 @@ async def handle_settings_callback(
         field = data.split(":", 3)[3]
         prompts = {
             "api_key": "🔑 <b>API Key</b> سرویس هوش مصنوعی را بفرستید:\n<i>(پیام کلید شما پس از ثبت، برای امنیت خودکار حذف می‌شود)</i>",
-            "model": "🧠 نام مدل را بفرستید:\n<i>مثال برای Gemini:</i> <code>gemini-2.5-flash</code> یا <code>gemini-2.5-pro</code>\n<i>مثال برای OpenAI/AvalAI:</i> <code>gpt-4o-mini</code> یا <code>gpt-4o</code>",
+            "model": "🧠 نام مدل را بفرستید:\n<i>مثال برای Gemini:</i> <code>gemini-3.5-flash-lite</code> یا <code>gemini-2.5-pro</code>\n<i>مثال برای OpenAI/AvalAI:</i> <code>gpt-4o-mini</code> یا <code>gpt-4o</code>",
             "base_url": "🌐 آدرس Base URL را بفرستید (یا کلمه <code>default</code> برای پیش‌فرض):\n<i>مثال AvalAI:</i> <code>https://api.avalai.ir/v1</code>",
         }
         if field not in prompts:
@@ -764,6 +797,71 @@ async def _advance_wizard(
             await _edit_or_reply(update, text, kb)
         else:
             await update.effective_message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+    if kind == "ai_wizard":
+        title = draft.get("title", "AI")
+        total = int(draft.get("total_steps", 2))
+        if stage == "api_key":
+            if len(value) < 8:
+                await send("❌ کلید API معتبر نیست (خیلی کوتاه است). دوباره بفرستید:", _cancel_kb("cfg:ai"))
+                return
+            draft["api_key"] = value
+            default_model = draft.get("default_model", "gpt-4o-mini")
+            step["stage"] = "model"
+            step["default"] = default_model
+            await send(
+                f"⚡ <b>راه‌اندازی {title} (مرحله ۲ از {total})</b>\n\n"
+                f"🧠 نام مدل مورد نظر را بفرستید (یا از پیش‌فرض استفاده کنید):\n"
+                f"<i>پیش‌فرض پیشنهادی:</i> <code>{formatting.esc(default_model)}</code>",
+                _cancel_kb("cfg:ai", f"استفاده از پیش‌فرض ({default_model})"),
+            )
+            return
+        if stage == "model":
+            model_val = value or draft.get("default_model", "gpt-4o-mini")
+            draft["model"] = model_val
+            if draft.get("provider") == "gemini":
+                ai = cfg.setdefault("ai", {})
+                ai["enabled"] = True
+                ai["provider"] = "gemini"
+                ai["api_key"] = draft["api_key"]
+                ai["model"] = model_val
+                ai["base_url"] = ""
+                _save_and_reset(cfg, context, reset_cache)
+                _clear_step(context)
+                text, kb = render_ai_menu(cfg)
+                await send(
+                    f"✅ <b>تنظیمات {title} با موفقیت ذخیره شد!</b>\n"
+                    "حالا روی دکمه «🔌 تست اتصال هوش مصنوعی» بزنید.\n\n" + text,
+                    kb,
+                )
+                return
+            default_url = draft.get("default_base_url", "https://api.openai.com/v1")
+            step["stage"] = "base_url"
+            step["default"] = default_url
+            await send(
+                f"⚡ <b>راه‌اندازی {title} (مرحله ۳ از {total})</b>\n\n"
+                f"🌐 آدرس <b>Base URL</b> را بفرستید (یا از پیش‌فرض استفاده کنید):\n"
+                f"<i>پیش‌فرض:</i> <code>{formatting.esc(default_url)}</code>",
+                _cancel_kb("cfg:ai", f"استفاده از پیش‌فرض ({default_url})"),
+            )
+            return
+        if stage == "base_url":
+            url_val = draft.get("default_base_url", "") if value.lower() in ("", "default", "none", "-") else value.rstrip("/")
+            ai = cfg.setdefault("ai", {})
+            ai["enabled"] = True
+            ai["provider"] = draft.get("provider", "openai")
+            ai["api_key"] = draft["api_key"]
+            ai["model"] = draft["model"]
+            ai["base_url"] = url_val
+            _save_and_reset(cfg, context, reset_cache)
+            _clear_step(context)
+            text, kb = render_ai_menu(cfg)
+            await send(
+                f"✅ <b>تنظیمات {title} با موفقیت ذخیره شد!</b>\n"
+                "حالا روی دکمه «🔌 تست اتصال هوش مصنوعی» بزنید.\n\n" + text,
+                kb,
+            )
+            return
 
     if kind == "panel_wizard":
         if stage == "host":
@@ -974,6 +1072,7 @@ async def handle_settings_text(
     is_secret = (
         kind == "bot_token"
         or (kind == "ai_edit" and step.get("field") == "api_key")
+        or (kind == "ai_wizard" and step.get("stage") == "api_key")
         or (kind in ("panel_edit", "srv_edit") and step.get("field") == "password")
         or (kind in ("panel_wizard", "srv_wizard") and step.get("stage") == "password")
     )
@@ -983,7 +1082,7 @@ async def handle_settings_text(
         except Exception:  # noqa: BLE001
             pass
 
-    if kind in ("panel_wizard", "srv_wizard"):
+    if kind in ("panel_wizard", "srv_wizard", "ai_wizard"):
         await _advance_wizard(update, context, cfg, reset_cache, raw, via_callback=False)
         return True
 

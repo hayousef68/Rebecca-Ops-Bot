@@ -523,7 +523,7 @@ def _chat_gemini(
     panel: Any,
 ) -> ChatResult:
     base_url = settings["base_url"] or "https://generativelanguage.googleapis.com/v1beta"
-    model = settings["model"] or "gemini-2.5-flash"
+    model = settings["model"] or "gemini-3.5-flash-lite"
     url = f"{base_url}/models/{model}:generateContent"
     specs = _tool_specs(settings["allow_ssh_exec"])
     tools_payload = _gemini_tools_payload(specs)
@@ -545,7 +545,7 @@ def _chat_gemini(
                 "tools": tools_payload,
                 "generationConfig": {"temperature": settings["temperature"]},
             }
-            resp = client.post(url, params={"key": settings["api_key"]}, json=body)
+            resp = client.post(url, headers={"x-goog-api-key": settings["api_key"], "Content-Type": "application/json"}, json=body)
             if resp.status_code >= 400:
                 raise AIAgentError(f"Gemini API HTTP {resp.status_code}: {resp.text[:500]}")
             data = resp.json()
@@ -691,7 +691,7 @@ def test_ai_connection(cfg: dict[str, Any]) -> str:
                 url = f"{base_url}/models/{settings['model']}:generateContent"
                 resp = client.post(
                     url,
-                    params={"key": settings["api_key"]},
+                    headers={"x-goog-api-key": settings["api_key"], "Content-Type": "application/json"},
                     json={"contents": [{"role": "user", "parts": [{"text": "Say OK in one word."}]}]},
                 )
                 if resp.status_code >= 400:

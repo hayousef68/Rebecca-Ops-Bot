@@ -53,7 +53,7 @@ def default_config(token: str = "", allowed_user_ids: list[int] | None = None) -
             "provider": "gemini",
             "api_key": "",
             "base_url": "",
-            "model": "gemini-2.5-flash",
+            "model": "gemini-3.5-flash-lite",
             "temperature": 0.2,
             "max_history": 14,
             "allow_ssh_exec": True,
@@ -144,7 +144,7 @@ def _normalize_and_validate(cfg: dict[str, Any]) -> None:
     ai.setdefault("provider", "gemini")
     ai.setdefault("api_key", "")
     ai.setdefault("base_url", "")
-    ai.setdefault("model", "gemini-2.5-flash" if ai.get("provider") == "gemini" else "gpt-4o-mini")
+    ai.setdefault("model", "gemini-3.5-flash-lite" if ai.get("provider") == "gemini" else "gpt-4o-mini")
     ai.setdefault("temperature", 0.2)
     ai.setdefault("max_history", 14)
     ai.setdefault("allow_ssh_exec", True)
@@ -179,7 +179,7 @@ def ai_settings(cfg: dict[str, Any]) -> dict[str, Any]:
     provider = str(ai.get("provider") or "gemini").strip().lower()
     if provider not in ("gemini", "openai"):
         provider = "gemini"
-    default_model = "gemini-2.5-flash" if provider == "gemini" else "gpt-4o-mini"
+    default_model = "gemini-3.5-flash-lite" if provider == "gemini" else "gpt-4o-mini"
     return {
         "enabled": bool(ai.get("enabled", True)),
         "provider": provider,
