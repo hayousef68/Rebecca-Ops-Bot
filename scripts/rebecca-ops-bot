@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+INSTALL_DIR="${INSTALL_DIR:-/opt/rebecca-ops-bot}"
+SERVICE="rebecca-ops-bot"
+RAW_BASE="https://raw.githubusercontent.com/hayousef68/Rebecca-Ops-Bot/main"
+
+usage() {
+  cat <<EOF
+Usage: rebecca-ops-bot <command> [args]
+
+Commands:
+  status            Show service status
+  start             Start the bot service
+  stop              Stop the bot service
+  restart           Restart the bot service
+  enable            Enable and start at boot
+  disable           Disable and stop
+  logs [N]          Show last N log lines (default 100)
+  follow            Follow live logs (Ctrl+C to exit)
+  config            Edit config.json
+  audit             Run full audit via CLI
+  errors            Show recent log errors via CLI
+  heal              Auto-fix known issues via CLI
+  test              Run unit tests
+  version           Show installed git commit
+  update            Pull latest version and restart
+  uninstall [--purge]  Remove service (keeps config backup unless --purge)
+EOF
+}
+
+cmd="${1:-help}"
+[ $# -gt 0 ] && shift || true
+
+case "$cmd" in
+  status) systemctl status "$SERVICE" --no-pager "$@" ;;
+  start) systemctl start "$SERVICE"; systemctl is-active "$SERVICE" ;;
+  stop) systemctl stop "$SERVICE"; echo "stopped" ;;
+  restart) systemctl restart "$SERVICE"; sleep 1; systemctl is-active "$SERVICE" ;;
+  enable) systemctl enable --now "$SERVICE"; systemctl is-active "$SERVICE" ;;
+  disable) systemctl disable --now "$SERVICE"; echo "disabled" ;;
+  logs) journalctl -u "$SERVICE" -n "${1:-100}" --no-pager ;;
+  follow) journalctl -u "$SERVICE" -f ;;
+  config) "${EDITOR:-nano}" "$INSTALL_DIR/config.json" ;;
+  audit) cd "$INSTALL_DIR" && ./.venv/bin/python -m rebecca_bot.cli audit "$@" ;;
+  errors) cd "$INSTALL_DIR" && ./.venv/bin/python -m rebecca_bot.cli errors "$@" ;;
+  heal) cd "$INSTALL_DIR" && ./.venv/bin/python -m rebecca_bot.cli heal "$@" ;;
+  test) cd "$INSTALL_DIR" && PYTHONPATH=. ./.venv/bin/python -m unittest discover -s tests "$@" ;;
+  version) git -C "$INSTALL_DIR" log --oneline -1 ;;
+  update) curl -fsSL "$RAW_BASE/scripts/update.sh" | bash ;;
+  uninstall) curl -fsSL "$RAW_BASE/scripts/uninstall.sh" | bash -s -- "$@" ;;
+  help|-h|--help) usage ;;
+  *) echo "Unknown command: $cmd" >&2; usage; exit 2 ;;
+esac

@@ -6,6 +6,81 @@
 
 ---
 
+## 🚀 نصب و مدیریت سریع (یک‌خطی)
+
+### نصب
+```bash
+curl -fsSL https://raw.githubusercontent.com/hayousef68/Rebecca-Ops-Bot/main/scripts/install.sh | sudo bash
+```
+اسکریپت پیش‌نیازها (python3/venv/git/curl)، کد را در `/opt/rebecca-ops-bot`، virtualenv، `config.json`، سرویس systemd و دستور مدیریت `rebecca-ops-bot` را نصب می‌کند.
+
+بعد از نصب، توکن ربات و آیدی تلگرام خود را تنظیم و سرویس را فعال کنید:
+```bash
+sudo nano /opt/rebecca-ops-bot/config.json
+sudo systemctl enable --now rebecca-ops-bot
+sudo rebecca-ops-bot status
+```
+
+### آپدیت (یک‌خطی)
+```bash
+curl -fsSL https://raw.githubusercontent.com/hayousef68/Rebecca-Ops-Bot/main/scripts/update.sh | sudo bash
+```
+کد را از `main` می‌گیرد، وابستگی‌ها را به‌روز می‌کند و سرویس را ری‌استارت می‌کند. `config.json` دست‌نخورده می‌ماند.
+
+### حذف (یک‌خطی)
+```bash
+curl -fsSL https://raw.githubusercontent.com/hayousef68/Rebecca-Ops-Bot/main/scripts/uninstall.sh | sudo bash
+```
+سرویس را متوقف و حذف می‌کند و قبل از پاک‌کردن پوشه، از `config.json` و `backups/` در `/root/rebecca-ops-bot-backup-<تاریخ>/` بکاپ می‌گیرد.
+
+حذف کامل همراه با کانفیگ و بکاپ‌ها:
+```bash
+curl -fsSL https://raw.githubusercontent.com/hayousef68/Rebecca-Ops-Bot/main/scripts/uninstall.sh | sudo bash -s -- --purge
+```
+
+### دستورهای مدیریتی
+```bash
+sudo rebecca-ops-bot status          # وضعیت سرویس
+sudo rebecca-ops-bot restart         # ری‌استارت ربات
+sudo rebecca-ops-bot start           # اجرا
+sudo rebecca-ops-bot stop            # توقف
+sudo rebecca-ops-bot logs 200        # ۲۰۰ خط آخر لاگ
+sudo rebecca-ops-bot follow          # لاگ زنده (Ctrl+C برای خروج)
+sudo rebecca-ops-bot config          # ویرایش config.json
+sudo rebecca-ops-bot audit           # بررسی کامل از خط فرمان
+sudo rebecca-ops-bot errors          # خطاهای لاگ‌ها از خط فرمان
+sudo rebecca-ops-bot heal            # رفع خودکار از خط فرمان
+sudo rebecca-ops-bot test            # اجرای تست‌ها
+sudo rebecca-ops-bot version         # نسخه نصب‌شده
+sudo rebecca-ops-bot update          # آپدیت + ری‌استارت
+sudo rebecca-ops-bot uninstall       # حذف با نگه‌داشتن بکاپ کانفیگ
+```
+
+معادل‌های مستقیم systemd/journalctl:
+```bash
+sudo systemctl status rebecca-ops-bot
+sudo systemctl restart rebecca-ops-bot
+sudo systemctl stop rebecca-ops-bot
+sudo systemctl start rebecca-ops-bot
+sudo journalctl -u rebecca-ops-bot -f
+sudo journalctl -u rebecca-ops-bot -n 200 --no-pager
+sudo journalctl -u rebecca-ops-bot --since "1 hour ago"
+```
+
+اجرای دستی برای دیباگ (بدون systemd):
+```bash
+cd /opt/rebecca-ops-bot && sudo ./.venv/bin/python bot.py
+```
+
+بکاپ دستی کانفیگ:
+```bash
+sudo cp /opt/rebecca-ops-bot/config.json /root/rebecca-ops-bot-config-backup.json
+```
+
+مسیرها: برنامه `/opt/rebecca-ops-bot`، سرویس `/etc/systemd/system/rebecca-ops-bot.service`، دستور مدیریت `/usr/local/bin/rebecca-ops-bot`، بکاپ‌های تغییرات کانفیگ در `/opt/rebecca-ops-bot/backups/` و `/root/backups/opsbot/` روی سرورهای نود.
+
+---
+
 ## ۱) امکانات
 
 ### بررسی کامل (`/audit`)
@@ -195,5 +270,10 @@ rebecca-ops-bot/
 │   └── cli.py                # رابط خط فرمان
 ├── tests/test_wireguard.py
 ├── tests/test_errors.py
+├── scripts/
+│   ├── install.sh            # نصب یک‌خطی
+│   ├── update.sh             # آپدیت یک‌خطی
+│   ├── uninstall.sh          # حذف یک‌خطی
+│   └── rebecca-ops-bot       # دستور مدیریت (status/logs/restart/audit/...)
 └── systemd/rebecca-ops-bot.service
 ```
