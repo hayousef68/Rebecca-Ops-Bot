@@ -15,7 +15,7 @@ class ConfigError(RuntimeError):
 
 _ALIAS_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 _PLACEHOLDER_HOSTS = {"", "203.0.113.10", "203.0.113.11", "203.0.113.12", "203.0.113.13", "203.0.113.14"}
-_PLACEHOLDER_SECRETS = {"", "CHANGE_ME", "PUT_YOUR_BOT_TOKEN_HERE"}
+_PLACEHOLDER_SECRETS = {"", "CHANGE_ME", "PUT_YOUR_BOT_TOKEN_HERE", "PUT_YOUR_API_KEY_HERE"}
 
 
 def default_config(token: str = "", allowed_user_ids: list[int] | None = None) -> dict[str, Any]:
@@ -47,6 +47,16 @@ def default_config(token: str = "", allowed_user_ids: list[int] | None = None) -
         "ssh": {
             "timeout": 20,
             "retries": 3,
+        },
+        "ai": {
+            "enabled": True,
+            "provider": "gemini",
+            "api_key": "",
+            "base_url": "",
+            "model": "gemini-2.5-flash",
+            "temperature": 0.2,
+            "max_history": 14,
+            "allow_ssh_exec": True,
         },
     }
 
@@ -126,6 +136,19 @@ def _normalize_and_validate(cfg: dict[str, Any]) -> None:
     cfg.setdefault("audit", {})
     cfg.setdefault("ssh", {"timeout": 20, "retries": 3})
 
+    ai = cfg.setdefault("ai", {})
+    if not isinstance(ai, dict):
+        cfg["ai"] = {}
+        ai = cfg["ai"]
+    ai.setdefault("enabled", True)
+    ai.setdefault("provider", "gemini")
+    ai.setdefault("api_key", "")
+    ai.setdefault("base_url", "")
+    ai.setdefault("model", "gemini-2.5-flash" if ai.get("provider") == "gemini" else "gpt-4o-mini")
+    ai.setdefault("temperature", 0.2)
+    ai.setdefault("max_history", 14)
+    ai.setdefault("allow_ssh_exec", True)
+
 
 def validate_alias(alias: str) -> str:
     clean = (alias or "").strip()
@@ -143,6 +166,30 @@ def is_panel_configured(cfg: dict[str, Any]) -> bool:
 def is_server_configured(srv: dict[str, Any]) -> bool:
     host = str(srv.get("host") or "").strip()
     return bool(host) and host not in _PLACEHOLDER_HOSTS
+
+
+def is_ai_configured(cfg: dict[str, Any]) -> bool:
+    ai = cfg.get("ai") or {}
+    key = str(ai.get("api_key") or "").strip()
+    return bool(ai.get("enabled", True)) and bool(key) and key not in _PLACEHOLDER_SECRETS and not key.startswith("PUT_")
+
+
+def ai_settings(cfg: dict[str, Any]) -> dict[str, Any]:
+    ai = cfg.get("ai") or {}
+    provider = str(ai.get("provider") or "gemini").strip().lower()
+    if provider not in ("gemini", "openai"):
+        provider = "gemini"
+    default_model = "gemini-2.5-flash" if provider == "gemini" else "gpt-4o-mini"
+    return {
+        "enabled": bool(ai.get("enabled", True)),
+        "provider": provider,
+        "api_key": str(ai.get("api_key") or "").strip(),
+        "base_url": str(ai.get("base_url") or "").strip().rstrip("/"),
+        "model": str(ai.get("model") or default_model).strip(),
+        "temperature": float(ai.get("temperature", 0.2)),
+        "max_history": max(4, min(30, int(ai.get("max_history", 14)))),
+        "allow_ssh_exec": bool(ai.get("allow_ssh_exec", True)),
+    }
 
 
 def mask_secret(value: str | None, show_prefix: int = 0) -> str:

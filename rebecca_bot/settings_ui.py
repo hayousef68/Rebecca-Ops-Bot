@@ -10,10 +10,12 @@ from telegram.constants import ParseMode
 from telegram.error import BadRequest
 from telegram.ext import ContextTypes
 
-from . import formatting, ops
+from . import ai_agent, formatting, ops
 from .config import (
     ConfigError,
+    ai_settings,
     audit_settings,
+    is_ai_configured,
     is_panel_configured,
     is_server_configured,
     mask_secret,
@@ -98,11 +100,14 @@ def render_settings_home(cfg: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup
     n_iran = sum(1 for s in servers.values() if s.get("role") == "iran")
     admins = cfg.get("telegram", {}).get("allowed_user_ids") or []
     ssh_cfg = cfg.get("ssh") or {}
+    ai_cfg = ai_settings(cfg)
+    ai_line = f"✅ {ai_cfg['provider']} (<code>{formatting.esc(ai_cfg['model'])}</code>)" if is_ai_configured(cfg) else "⚠️ تنظیم نشده"
 
     text = (
         "⚙️ <b>تنظیمات ربات، پنل و سرورها</b>\n\n"
         f"🏛 <b>پنل Rebecca:</b> {panel_line}\n"
         f"🖥 <b>سرورها:</b> {len(servers)} عدد ({n_foreign} خارج 🌍 | {n_iran} ایران 🇮🇷)\n"
+        f"🤖 <b>چت‌بات هوش مصنوعی:</b> {ai_line}\n"
         f"👥 <b>ادمین‌های مجاز:</b> {len(admins)} نفر\n"
         f"⏱ <b>SSH:</b> Timeout {ssh_cfg.get('timeout', 20)}s | Retries {ssh_cfg.get('retries', 3)}\n\n"
         "بخش مورد نظر را انتخاب کنید:"
@@ -110,6 +115,7 @@ def render_settings_home(cfg: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup
     kb = InlineKeyboardMarkup([
         [InlineKeyboardButton("🏛 تنظیمات پنل (اتصال، رمز و دیتابیس)", callback_data="cfg:panel")],
         [InlineKeyboardButton("🖥 مدیریت سرورها (خارج و ایران / تانل)", callback_data="cfg:servers")],
+        [InlineKeyboardButton("🤖 تنظیمات چت‌بات هوش مصنوعی (AI)", callback_data="cfg:ai")],
         [
             InlineKeyboardButton("👥 ادمین‌ها", callback_data="cfg:admins"),
             InlineKeyboardButton("⚙️ تنظیمات پیشرفته", callback_data="cfg:adv"),
@@ -271,6 +277,47 @@ def render_advanced_menu(cfg: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup
             InlineKeyboardButton("🕒 ساعت لاگ", callback_data="cfg:adv:edit:log_hours"),
             InlineKeyboardButton("⏳ دقیقه Stuck", callback_data="cfg:adv:edit:stuck_min"),
         ],
+        [InlineKeyboardButton("🔙 بازگشت به تنظیمات", callback_data="cfg:menu")],
+    ])
+    return text, kb
+
+
+
+def render_ai_menu(cfg: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+    ai = ai_settings(cfg)
+    status = "✅ فعال و آماده" if is_ai_configured(cfg) else "⚠️ تنظیم نشده (API Key را وارد کنید)"
+    ssh_flag = "✅ مجاز (با تأیید دکمه‌ای)" if ai["allow_ssh_exec"] else "⛔️ غیرفعال"
+    base_url = ai["base_url"] or ("پیش‌فرض Google Gemini" if ai["provider"] == "gemini" else "https://api.openai.com/v1")
+
+    text = (
+        "🤖 <b>تنظیمات چت‌بات هوش مصنوعی (AI Ops)</b>\n"
+        f"وضعیت: {status}\n\n"
+        f"• 🔌 سرویس‌دهنده: <code>{formatting.esc(ai['provider'])}</code>\n"
+        f"• 🧠 مدل: <code>{formatting.esc(ai['model'])}</code>\n"
+        f"• 🔑 API Key: <code>{formatting.esc(mask_secret(ai['api_key'], show_prefix=4))}</code>\n"
+        f"• 🌐 Base URL: <code>{formatting.esc(base_url)}</code>\n"
+        f"• 💻 پیشنهاد دستور SSH: {ssh_flag}\n\n"
+        "<i>یکی از سرویس‌های آماده را انتخاب کنید یا فیلدها را دستی تنظیم کنید:</i>"
+    )
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔌 تست اتصال هوش مصنوعی", callback_data="cfg:ai:test")],
+        [
+            InlineKeyboardButton("✨ Google Gemini", callback_data="cfg:ai:preset:gemini"),
+            InlineKeyboardButton("🇮🇷 AvalAI", callback_data="cfg:ai:preset:avalai"),
+        ],
+        [
+            InlineKeyboardButton("🌐 OpenAI", callback_data="cfg:ai:preset:openai"),
+            InlineKeyboardButton("🔀 OpenRouter", callback_data="cfg:ai:preset:openrouter"),
+        ],
+        [
+            InlineKeyboardButton("🔑 وارد کردن API Key", callback_data="cfg:ai:edit:api_key"),
+            InlineKeyboardButton("🧠 تغییر مدل", callback_data="cfg:ai:edit:model"),
+        ],
+        [
+            InlineKeyboardButton("🌐 تغییر Base URL", callback_data="cfg:ai:edit:base_url"),
+            InlineKeyboardButton("💻 SSH با تأیید", callback_data="cfg:ai:toggle_ssh"),
+        ],
+        [InlineKeyboardButton("💬 باز کردن چت‌بات AI", callback_data="menu:ai")],
         [InlineKeyboardButton("🔙 بازگشت به تنظیمات", callback_data="cfg:menu")],
     ])
     return text, kb
@@ -616,6 +663,71 @@ async def handle_settings_callback(
         await _edit_or_reply(update, prompts[field], _cancel_kb("cfg:adv"))
         return True
 
+    if data == "cfg:ai":
+        _clear_step(context)
+        text, kb = render_ai_menu(cfg)
+        await _edit_or_reply(update, text, kb)
+        return True
+
+    if data == "cfg:ai:test":
+        _clear_step(context)
+        await _edit_or_reply(update, "⏳ در حال تست اتصال به سرویس هوش مصنوعی...")
+        res = await asyncio.to_thread(ai_agent.test_ai_connection, cfg)
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🔄 تست مجدد", callback_data="cfg:ai:test")],
+            [InlineKeyboardButton("💬 شروع گفتگو با AI", callback_data="menu:ai")],
+            [InlineKeyboardButton("🔙 تنظیمات AI", callback_data="cfg:ai")],
+        ])
+        await _edit_or_reply(update, res, kb)
+        return True
+
+    if data.startswith("cfg:ai:preset:"):
+        _clear_step(context)
+        preset = data.split(":", 3)[3]
+        ai = cfg.setdefault("ai", {})
+        if preset == "gemini":
+            ai["provider"] = "gemini"
+            ai["base_url"] = ""
+            ai["model"] = "gemini-2.5-flash"
+        elif preset == "avalai":
+            ai["provider"] = "openai"
+            ai["base_url"] = "https://api.avalai.ir/v1"
+            ai["model"] = "gpt-4o-mini"
+        elif preset == "openai":
+            ai["provider"] = "openai"
+            ai["base_url"] = "https://api.openai.com/v1"
+            ai["model"] = "gpt-4o-mini"
+        elif preset == "openrouter":
+            ai["provider"] = "openai"
+            ai["base_url"] = "https://openrouter.ai/api/v1"
+            ai["model"] = "google/gemini-2.5-flash"
+        _save_and_reset(cfg, context, reset_cache)
+        text, kb = render_ai_menu(cfg)
+        await _edit_or_reply(update, f"✅ پروفایل <b>{formatting.esc(preset)}</b> تنظیم شد. حالا API Key را وارد کنید.\n\n" + text, kb)
+        return True
+
+    if data == "cfg:ai:toggle_ssh":
+        _clear_step(context)
+        ai = cfg.setdefault("ai", {})
+        ai["allow_ssh_exec"] = not bool(ai.get("allow_ssh_exec", True))
+        _save_and_reset(cfg, context, reset_cache)
+        text, kb = render_ai_menu(cfg)
+        await _edit_or_reply(update, text, kb)
+        return True
+
+    if data.startswith("cfg:ai:edit:"):
+        field = data.split(":", 3)[3]
+        prompts = {
+            "api_key": "🔑 <b>API Key</b> سرویس هوش مصنوعی را بفرستید:\n<i>(پیام کلید شما پس از ثبت، برای امنیت خودکار حذف می‌شود)</i>",
+            "model": "🧠 نام مدل را بفرستید:\n<i>مثال برای Gemini:</i> <code>gemini-2.5-flash</code> یا <code>gemini-2.5-pro</code>\n<i>مثال برای OpenAI/AvalAI:</i> <code>gpt-4o-mini</code> یا <code>gpt-4o</code>",
+            "base_url": "🌐 آدرس Base URL را بفرستید (یا کلمه <code>default</code> برای پیش‌فرض):\n<i>مثال AvalAI:</i> <code>https://api.avalai.ir/v1</code>",
+        }
+        if field not in prompts:
+            return True
+        context.user_data["cfg_step"] = {"kind": "ai_edit", "field": field}
+        await _edit_or_reply(update, prompts[field], _cancel_kb("cfg:ai"))
+        return True
+
     if data == "cfg:token":
         cur = mask_secret(cfg.get("telegram", {}).get("token"), show_prefix=6)
         context.user_data["cfg_step"] = {"kind": "bot_token"}
@@ -861,6 +973,7 @@ async def handle_settings_text(
 
     is_secret = (
         kind == "bot_token"
+        or (kind == "ai_edit" and step.get("field") == "api_key")
         or (kind in ("panel_edit", "srv_edit") and step.get("field") == "password")
         or (kind in ("panel_wizard", "srv_wizard") and step.get("stage") == "password")
     )
@@ -985,6 +1098,27 @@ async def handle_settings_text(
         _save_and_reset(cfg, context, reset_cache)
         _clear_step(context)
         text, kb = render_advanced_menu(cfg)
+        await msg.reply_text("✅ ذخیره شد.\n\n" + text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        return True
+
+    if kind == "ai_edit":
+        field = step["field"]
+        ai = cfg.setdefault("ai", {})
+        if field == "api_key":
+            if len(raw) < 8:
+                await msg.reply_text("❌ کلید API خیلی کوتاه به نظر می‌رسد. دوباره بفرستید:", reply_markup=_cancel_kb("cfg:ai"))
+                return True
+            ai["api_key"] = raw
+        elif field == "model":
+            if not raw:
+                await msg.reply_text("❌ نام مدل نمی‌تواند خالی باشد:", reply_markup=_cancel_kb("cfg:ai"))
+                return True
+            ai["model"] = raw
+        elif field == "base_url":
+            ai["base_url"] = "" if raw.lower() in ("default", "none", "-") else raw.rstrip("/")
+        _save_and_reset(cfg, context, reset_cache)
+        _clear_step(context)
+        text, kb = render_ai_menu(cfg)
         await msg.reply_text("✅ ذخیره شد.\n\n" + text, parse_mode=ParseMode.HTML, reply_markup=kb)
         return True
 
