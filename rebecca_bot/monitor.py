@@ -7,7 +7,7 @@ from typing import Any
 
 from telegram import InlineKeyboardMarkup
 
-from . import formatting, fullcheck, fullcheck_ui, ops
+from . import formatting, fullcheck, fullcheck_ui, history, ops
 from .config import is_panel_configured
 
 log = logging.getLogger(__name__)
@@ -37,7 +37,19 @@ async def loop(app: Any) -> None:
                 result = await asyncio.to_thread(_check, cfg)
                 new, current = new_critical(seen, result["issues"])
                 if new:
-                    await _alert(app, cfg, new)
+                    # Re-check before alerting so a brief SSH blip does not page you.
+                    await asyncio.sleep(60)
+                    result = await asyncio.to_thread(_check, cfg)
+                    new, current = new_critical(seen, result["issues"])
+                    confirmed = {i["key"] for i in new}
+                    if new:
+                        await _alert(app, cfg, new)
+                    current = {k for k in current if k in confirmed or k in seen}
+                _, resolved = await asyncio.to_thread(history.record, cfg, result["issues"])
+                for e in resolved:
+                    if e["severity"] == "critical":
+                        await _notify(app, cfg, f"✅ <b>برطرف شد:</b> {formatting.esc(e['title'])}\n"
+                                                f"مدت: {history.duration(e['resolved'] - e['opened'])}")
                 seen = current
         except Exception:  # noqa: BLE001 - monitoring must survive any single failure
             log.exception("monitor round failed")
@@ -48,18 +60,23 @@ async def _alert(app: Any, cfg: dict[str, Any], issues: list[dict[str, Any]]) ->
     shown = issues[:8]
     rows = fullcheck_ui.issue_rows(app.bot_data, shown)
     text = "\n".join(["🚨 <b>ایراد بحرانی جدید</b>"] + [
-        f"<b>{n}.</b> {formatting.esc(i['title'])}" for n, i in enumerate(shown, 1)
+        f"<b>{n}.</b> {formatting.esc(i['title'])}"
+        + (f" (+{len(i['symptoms'])} علامت وابسته)" if i.get("symptoms") else "")
+        for n, i in enumerate(shown, 1)
     ])
     if len(issues) > len(shown):
         text += f"\n… و {len(issues) - len(shown)} مورد دیگر؛ /check را بزنید."
+    if not await _notify(app, cfg, text, InlineKeyboardMarkup(rows)):
+        raise RuntimeError("alert not delivered; will retry next round")
+
+
+async def _notify(app: Any, cfg: dict[str, Any], text: str, markup: Any = None) -> bool:
     tg = cfg["telegram"]
     delivered = 0
     for chat_id in tg.get("admin_chat_ids") or tg.get("allowed_user_ids") or []:
         try:
-            await app.bot.send_message(chat_id, text, parse_mode="HTML",
-                                       reply_markup=InlineKeyboardMarkup(rows))
+            await app.bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
             delivered += 1
         except Exception:  # noqa: BLE001
             log.exception("alert to %s failed", chat_id)
-    if not delivered:
-        raise RuntimeError("alert not delivered; will retry next round")
+    return bool(delivered)

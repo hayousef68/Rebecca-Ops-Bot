@@ -18,7 +18,7 @@ from telegram.ext import (
     filters,
 )
 
-from rebecca_bot import fullcheck_ui, monitor
+from rebecca_bot import fullcheck_ui, history, monitor
 from rebecca_bot import ai_agent, fixer, formatting, heal, ops, phpmyadmin, settings_ui, wireguard
 from rebecca_bot.config import ai_settings, audit_settings, is_ai_configured, is_panel_configured, load_config
 from rebecca_bot.panel import PanelDB
@@ -337,6 +337,23 @@ async def cmd_check(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     cfg = context.application.bot_data["cfg"]
     await fullcheck_ui.scan(update.effective_message, context, cfg, *_ctx(cfg))
+
+
+@restricted
+async def cmd_history(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    cfg = context.application.bot_data["cfg"]
+    await update.effective_message.reply_text(history.format_history(history.load(cfg)), parse_mode=ParseMode.HTML)
+
+
+@restricted
+async def cmd_ignored(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    cfg = context.application.bot_data["cfg"]
+    items = history.load_ignored(cfg)
+    if not items:
+        await update.effective_message.reply_text("موردی نادیده گرفته نشده است.")
+        return
+    rows = [[InlineKeyboardButton(f"↩️ {t}"[:60], callback_data=f"fc:unign:{k}")] for k, t in items.items()]
+    await update.effective_message.reply_text("🙈 موارد نادیده‌گرفته‌شده:", reply_markup=InlineKeyboardMarkup(rows))
 
 
 @restricted
@@ -1084,6 +1101,7 @@ async def _post_init(app: Application) -> None:
             BotCommand("ai", "چت با دستیار هوشمند عیب‌یابی"),
             BotCommand("settings", "تنظیمات پنل، سرورها و رمزها"),
             BotCommand("check", "بررسی صفر تا صد و رفع ایراد"),
+            BotCommand("history", "تاریخچهٔ ایرادها و مدت هرکدام"),
             BotCommand("audit", "بررسی کامل پنل، نودها، تانل و Xray"),
             BotCommand("status", "خلاصه سریع وضعیت"),
             BotCommand("errors", "خطاهای لاگ پنل، نود و تانل"),
@@ -1119,6 +1137,8 @@ def main() -> None:
     app.add_handler(CommandHandler("audit", cmd_audit))
     app.add_handler(CommandHandler("errors", cmd_errors))
     app.add_handler(CommandHandler("check", cmd_check))
+    app.add_handler(CommandHandler("history", cmd_history))
+    app.add_handler(CommandHandler("ignored", cmd_ignored))
     app.add_handler(CommandHandler("heal", cmd_heal))
     app.add_handler(CommandHandler("nodes", cmd_nodes))
     app.add_handler(CommandHandler("ports", cmd_ports))

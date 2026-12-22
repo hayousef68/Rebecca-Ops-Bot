@@ -13,6 +13,9 @@ HINTS: dict[str, str] = {
     "health_time": "timedatectl set-ntp true ؛ ساعت نادرست باعث خطای TLS و پروتکل‌های Xray می‌شود.",
     "health_service": "journalctl -u <سرویس> -n 100 --no-pager و systemctl status <سرویس>",
     "health_docker": "docker logs --tail 100 <کانتینر>",
+    "net_node_port_closed": "از سرور نود فایروال و روشن بودن rebecca-node را بررسی کنید: ss -ltnp | grep <پورت>",
+    "net_node_dns_failed": "رکورد DNS آدرس نود را بررسی کنید یا آن را با IP جایگزین کنید.",
+    "net_node_slow": "کیفیت مسیر شبکه یا بار سرور نود را بررسی کنید (ping و mtr از پنل).",
     "health_cert": "گواهی را تمدید کنید (certbot renew یا acme.sh) و سرویس را ری‌استارت کنید.",
     "node_not_connected": "سرویس rebecca-node و باز بودن پورت ایجنت از سمت پنل را بررسی کنید.",
     "node_xray_not_running": "لاگ ایجنت نود را ببینید و کانفیگ را با xray -test بسنجید.",
@@ -38,25 +41,26 @@ def findings(probe: dict[str, Any]) -> list[tuple[str, str, str, str, str]]:
             out.append(("critical" if value >= crit else "warn", code, title, detail, target))
 
     for d in h.get("disks") or []:
-        level(d["used"], 85, 95, "health_disk", f"دیسک {d['mount']} {d['used']}٪ پر است", f"mount={d['mount']}", d["mount"])
+        level(d["used"], 90, 95, "health_disk", f"دیسک {d['mount']} {d['used']}٪ پر است", f"mount={d['mount']}", d["mount"])
     for d in h.get("inodes") or []:
-        level(d["used"], 85, 95, "health_inode", f"inode مسیر {d['mount']} {d['used']}٪ پر است", f"mount={d['mount']}")
+        level(d["used"], 90, 95, "health_inode", f"inode مسیر {d['mount']} {d['used']}٪ پر است", f"mount={d['mount']}")
     total, avail = h.get("mem_total_kb") or 0, h.get("mem_available_kb")
     if total and avail is not None:
         used = round(100 * (1 - avail / total))
         level(used, 90, 97, "health_memory", f"حافظه {used}٪ مصرف شده", f"available={avail // 1024}MB")
     load, cpus = probe.get("loadavg"), h.get("cpus") or 0
     if load and cpus:
-        level(load[1] / cpus, 1.5, 3, "health_load", "بار CPU بالاست", f"load5={load[1]} cpus={cpus}")
+        level(load[1] / cpus, 2, 4, "health_load", "بار CPU بالاست", f"load5={load[1]} cpus={cpus}")
     if h.get("conntrack_max"):
         pct = round(100 * (h.get("conntrack_count") or 0) / h["conntrack_max"])
         level(pct, 80, 95, "health_conntrack", f"جدول conntrack {pct}٪ پر است", f"max={h['conntrack_max']}")
-    if h.get("ntp_synced") == "no":
+    if h.get("ntp_synced") == "no" and not h.get("virt"):
         out.append(("warn", "health_time", "ساعت سرور همگام نیست", "NTPSynchronized=no", ""))
     for s in h.get("bad_services") or []:
-        relevant = any(k in s["unit"] for k in ("rebecca", "xray", "backpack", "mysql", "mariadb", "nginx", "docker"))
-        out.append(("critical" if relevant else "warn", "health_service",
-                    f"سرویس {s['unit']} خراب است یا مدام ری‌استارت می‌شود", f"state={s['state']}", s["unit"]))
+        # Only units the panel stack depends on; unrelated failed units (cloud-init, snapd...) are noise.
+        if any(k in s["unit"] for k in ("rebecca", "xray", "backpack", "mysql", "mariadb", "nginx", "docker")):
+            out.append(("critical", "health_service", f"سرویس {s['unit']} خراب یا متوقف است",
+                        f"state={s['state']}", s["unit"]))
     for c in h.get("certs") or []:
         days = c["days_left"]
         if days < 14:
@@ -65,3 +69,50 @@ def findings(probe: dict[str, Any]) -> list[tuple[str, str, str, str, str]]:
     for c in h.get("bad_containers") or []:
         out.append(("critical", "health_docker", f"کانتینر {c['name']} سالم نیست", c["status"], c["name"]))
     return out
+
+
+def measure(probe: dict[str, Any], code: str, target: str) -> tuple[bool, str] | None:
+    """Re-measure one check. None means it could not be measured (so nothing may be claimed)."""
+    h = probe.get("health")
+    if probe.get("probe_error") or not h:
+        return None
+    if code in ("health_disk", "health_inode"):
+        for d in h.get("disks" if code == "health_disk" else "inodes") or []:
+            if d["mount"] == target:
+                return d["used"] < 90, f"{d['used']}٪"
+        return None
+    if code == "health_service":
+        bad = {s["unit"] for s in h.get("bad_services") or []}
+        return target not in bad, "فعال" if target not in bad else "هنوز خراب"
+    if code == "health_docker":
+        bad = {c["name"] for c in h.get("bad_containers") or []}
+        return target not in bad, "سالم" if target not in bad else "هنوز خراب"
+    if code == "health_time":
+        return h.get("ntp_synced") != "no", f"NTP={h.get('ntp_synced') or '?'}"
+    if code == "health_conntrack" and h.get("conntrack_max"):
+        pct = round(100 * (h.get("conntrack_count") or 0) / h["conntrack_max"])
+        return pct < 80, f"{pct}٪"
+    if code == "health_cert":
+        for c in h.get("certs") or []:
+            if c["path"] == target:
+                return c["days_left"] >= 14, f"{c['days_left']} روز"
+    return None
+
+
+def summary(probe: dict[str, Any]) -> str:
+    """One line of real measurements, shown even when everything is normal."""
+    h = probe.get("health") or {}
+    if probe.get("probe_error") or not h:
+        return "اندازه‌گیری نشد"
+    parts = []
+    if h.get("disks"):
+        worst = max(h["disks"], key=lambda d: d["used"])
+        parts.append(f"دیسک {worst['used']}٪")
+    if h.get("mem_total_kb") and h.get("mem_available_kb") is not None:
+        parts.append(f"رم {round(100 * (1 - h['mem_available_kb'] / h['mem_total_kb']))}٪")
+    if probe.get("loadavg"):
+        parts.append(f"بار {probe['loadavg'][1]}")
+    if h.get("conntrack_max"):
+        parts.append(f"conntrack {round(100 * (h.get('conntrack_count') or 0) / h['conntrack_max'])}٪")
+    parts.append("ساعت ✔" if h.get("ntp_synced") != "no" else "ساعت ✘")
+    return " · ".join(parts)

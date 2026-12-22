@@ -6,6 +6,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
+from . import diagnose
 from . import errors as errs
 from . import health
 from . import phpmyadmin as pma
@@ -29,6 +30,7 @@ class Finding:
     fixable: bool = False
     fix_kind: str | None = None
     target: str = ""
+    cause: tuple | None = None
 
 
 @dataclass
@@ -42,6 +44,8 @@ class AuditReport:
     matrix: dict[str, Any] = field(default_factory=dict)
     errors: list[Any] = field(default_factory=list)
     phpmyadmin: dict[str, Any] = field(default_factory=dict)
+    host_probes: dict[str, dict[str, Any]] = field(default_factory=dict)
+    net: dict[int, dict[str, Any]] = field(default_factory=dict)
 
     def add(self, f: Finding) -> None:
         self.findings.append(f)
@@ -166,6 +170,7 @@ def _scan_hosts(cfg, ssh, report, probes):
         for sev, code, title, detail, target in health.findings(probe):
             report.add(Finding(sev, code, f"[{alias}] {title}", detail, server=alias, target=target))
     report.probes = probes
+    report.host_probes = hosts
     return probes, hosts
 
 
@@ -197,6 +202,7 @@ def run_audit(
         for ev in report.errors:
             report.add(Finding(ev.severity, f"{'oldlog' if ev.stale else 'log'}_{ev.code}",
                                f"[{ev.server}/{ev.unit}] {ev.title}", ev.last_line[:200], server=ev.server))
+        diagnose.correlate(cfg, report)
         return report
 
     report.nodes = nodes
@@ -239,6 +245,11 @@ def run_audit(
             if age > 600:
                 report.add(Finding("warn", "node_stale_heartbeat", f"نود {nid}: آخرین ارتباط قدیمی است",
                                    f"last_seen_at={n['last_seen_at']} (~{int(age)}s ago)", node_id=nid))
+
+    diagnose.active_checks(
+        cfg, ssh, report, active_nodes, down,
+        lambda sev, code, title, detail, nid: report.add(Finding(sev, code, title, detail, node_id=nid)),
+    )
 
     stale_deleted = [n for n in deleted_nodes if n["xray_status"] == "running" and (n["applied_revision"] or 0) > 0]
     if stale_deleted:
@@ -540,4 +551,5 @@ def run_audit(
         )
 
     report.matrix = build_port_matrix(cfg, probes, nodes)
+    diagnose.correlate(cfg, report)
     return report

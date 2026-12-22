@@ -6,7 +6,7 @@ import re
 import shlex
 from typing import Any
 
-from . import fixer, ops
+from . import fixer, health, history, ops
 from .config import panel_server
 from .health import hint_for
 
@@ -14,7 +14,7 @@ PANEL_HOST = "panel-host"
 _UNIT = re.compile(r"^[A-Za-z0-9_.@:-]+$")
 
 SECTIONS: list[tuple[str, tuple[str, ...]]] = [
-    ("اتصال پنل و سرورها", ("server_", "servers_", "panel_unreachable")),
+    ("اتصال پنل و سرورها", ("server_", "servers_", "panel_unreachable", "net_")),
     ("سلامت سیستم (دیسک، رم، CPU، ساعت)", ("health_disk", "health_inode", "health_memory", "health_load", "health_conntrack", "health_time")),
     ("سرویس‌ها و کانتینرها", ("health_service", "health_docker")),
     ("گواهی TLS و phpMyAdmin", ("health_cert", "phpmyadmin_")),
@@ -97,6 +97,13 @@ def run(cfg: dict[str, Any], ssh: Any, panel: Any) -> dict[str, Any]:
     report = ops.get_report(cfg, ssh, panel, check_runtime=True)
     order = {"critical": 0, "warn": 1}
     found = sorted((f for f in report.findings if f.severity in order), key=lambda f: order[f.severity])
+    ignored = history.load_ignored(cfg)
+    found = [f for f in found if _issue(cfg, f)["key"] not in ignored]
+    roots = [f for f in found if f.cause is None]
+    symptoms: dict[tuple, list[str]] = {}
+    for f in found:
+        if f.cause is not None:
+            symptoms.setdefault(f.cause, []).append(f.title)
     panel_down = any(f.code == "panel_unreachable" for f in found)
     sections = []
     for i, (name, prefixes) in enumerate(SECTIONS):
@@ -108,7 +115,7 @@ def run(cfg: dict[str, Any], ssh: Any, panel: Any) -> dict[str, Any]:
         else:
             mark = "⚪️" if panel_down and i >= _WITHOUT_PANEL else "✅"
         sections.append((mark, name, len(hits)))
-    return {"report": report, "sections": sections, "issues": [_issue(cfg, f) for f in found]}
+    return {"report": report, "ignored": len(ignored), "sections": sections, "issues": [{**_issue(cfg, f), "symptoms": symptoms.get((f.code, f.server, f.node_id, f.target), [])} for f in roots]}
 
 
 def apply(cfg: dict[str, Any], ssh: Any, panel: Any, keys: list[str]) -> list[str]:
@@ -129,7 +136,7 @@ def apply(cfg: dict[str, Any], ssh: Any, panel: Any, keys: list[str]) -> list[st
             if kind == "shell":
                 res = ssh.run(server_for(cfg, f.server), script, timeout=180)
                 out = (res.stdout + res.stderr).strip()[-300:]
-                lines.append(f"{label}: {'اجرا شد' if res.rc == 0 else 'ناموفق'} {out}")
+                lines.append(f"{label}: دستور {'بدون خطا اجرا شد' if res.rc == 0 else 'با خطا تمام شد'} {out} — نتیجهٔ واقعی در بررسی مجدد:")
             elif kind == "node":
                 lines.append(f"{label}: {fixer.restart_node_agent(cfg, ssh, report, f.node_id)}")
             elif kind == "stuck":
@@ -140,10 +147,37 @@ def apply(cfg: dict[str, Any], ssh: Any, panel: Any, keys: list[str]) -> list[st
                 lines += fixer.dedupe_tunnel_ports(cfg, ssh, f.server)
         except Exception as exc:  # noqa: BLE001
             lines.append(f"{label}: خطا {exc}")
-    left = {i["key"] for i in run(cfg, ssh, panel)["issues"]}
-    for key, (_f, item) in todo.items():
-        lines.append(("❌ هنوز باقی است: " if key in left else "✅ برطرف شد: ") + item["title"])
+    after = ops.get_report(cfg, ssh, panel, check_runtime=True)
+    still = {_issue(cfg, f)["key"]: f for f in after.findings}
+    panel_down = any(f.code == "panel_unreachable" for f in after.findings)
+    unreachable = {f.server for f in after.findings if f.code == "server_unreachable"}
+    for key, (f, item) in todo.items():
+        probe = after.host_probes.get(f.server or "", {})
+        measured = health.measure(probe, f.code, f.target) if f.code.startswith("health_") else None
+        if key in still:
+            lines.append(f"❌ هنوز باقی است: {item['title']} (الان: {still[key].detail})")
+        elif measured is not None:
+            ok, value = measured
+            lines.append(f"{'✅ برطرف شد' if ok else '❌ هنوز باقی است'}: {item['title']} — اندازه‌گیری مجدد: {value}")
+        elif f.server in unreachable or (panel_down and f.node_id is not None) or f.code.startswith("health_"):
+            lines.append(f"❓ نامشخص: {item['title']} — بعد از رفع، سرور قابل اندازه‌گیری نبود؛ /check را دوباره بزنید.")
+        else:
+            lines.append(f"✅ برطرف شد: {item['title']} (در بررسی مجدد دیده نشد)")
     return lines
+
+
+def measurements(report: Any) -> list[str]:
+    """Real numbers behind the verdict, so a normal state is visible, not assumed."""
+    out = [f"{alias}: {health.summary(p)}" for alias, p in report.host_probes.items()]
+    if any(f.code == "panel_unreachable" for f in report.findings):
+        out.append("دیتابیس پنل: پاسخ نداد")
+    else:
+        out.append(f"دیتابیس پنل: پاسخ داد ({len(report.active_nodes)} نود فعال)")
+    for n in report.active_nodes:
+        net = report.net.get(n["id"])
+        link = "—" if not net else (f"پورت باز {net['ms']}ms" if net.get("open") else "پورت بسته")
+        out.append(f"نود {n['id']} ({n['name']}): {n['status']}، Xray {n['xray_status']}، {link}")
+    return out
 
 
 def format_result(result: dict[str, Any]) -> str:
@@ -151,8 +185,12 @@ def format_result(result: dict[str, Any]) -> str:
 
     lines = ["🧭 <b>بررسی صفر تا صد</b>", ""]
     lines += [f"{mark} {name}" + (f" — {n} مورد" if n else "") for mark, name, n in result["sections"]]
+    lines += ["", "📊 <b>اندازه‌گیری‌های انجام‌شده</b>"]
+    lines += [f"• {esc(l)}" for l in measurements(result["report"])]
+    if result.get("ignored"):
+        lines.append(f"🙈 {result['ignored']} مورد نادیده‌گرفته‌شده (/ignored)")
     if not result["issues"]:
-        lines.append("\nایرادی در موارد بررسی‌شده پیدا نشد.")
+        lines.append("\n✅ ایرادی پیدا نشد؛ وضعیت نرمال است.")
     for num, i in enumerate(result["issues"], 1):
         lines.append(f"\n<b>{num}.</b> {'🔴' if i['severity'] == 'critical' else '🟡'} <b>{esc(i['title'])}</b>")
         if i["detail"]:
@@ -160,4 +198,6 @@ def format_result(result: dict[str, Any]) -> str:
         if i["hint"]:
             lines.append(f"💡 {esc(i['hint'])}")
         lines.append(f"🔧 {esc(i['fix'])}" if i["fix"] else "✋ نیاز به بررسی دستی")
+        if i.get("symptoms"):
+            lines.append(f"↳ علت اصلی {len(i['symptoms'])} علامت دیگر است: " + esc("؛ ".join(i["symptoms"][:3])))
     return "\n".join(lines)

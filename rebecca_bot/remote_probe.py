@@ -221,7 +221,8 @@ def read(path):
         return ""
 
 mem = dict(re.findall(r"^(\w+):\s+(\d+)", read("/proc/meminfo"), re.M))
-health = {"disks": usage("-P"), "inodes": usage("-Pi"), "cpus": os.cpu_count(),
+virt = sh("systemd-detect-virt --container 2>/dev/null").strip()
+health = {"virt": virt if virt != "none" else "", "disks": usage("-P"), "inodes": usage("-Pi"), "cpus": os.cpu_count(),
           "mem_total_kb": int(mem.get("MemTotal", 0)),
           "mem_available_kb": int(mem["MemAvailable"]) if "MemAvailable" in mem else None,
           "ntp_synced": sh("timedatectl show -p NTPSynchronized --value 2>/dev/null").strip()}
@@ -239,7 +240,9 @@ for l in sh("systemctl list-unit-files --type=service --state=enabled --plain --
     if "@." in u or not u.startswith(watched):
         continue
     state = sh("systemctl show " + u + " -p ActiveState -p Type --value 2>/dev/null").split()
-    if ("inactive" in state or "failed" in state) and "oneshot" not in state:
+    # A stopped service is only a fault for units the panel depends on; others may be stopped on purpose.
+    core = u.startswith(("rebecca", "mysql", "mariadb", "backpack-l3"))
+    if ("failed" in state or ("inactive" in state and core)) and "oneshot" not in state:
         bad[u] = "down"
 containers = []
 for l in sh("docker ps -a --format '{{.Names}}|{{.Status}}' 2>/dev/null").splitlines():

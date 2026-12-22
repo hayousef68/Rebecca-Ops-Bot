@@ -36,7 +36,7 @@ PATTERNS: list[tuple[str, str, str, str, str | None]] = [
     ("panel_telegram_network", r"telegram\.error\.NetworkError|httpx\.(ConnectError|ReadError)|httpcore\.(ConnectError|ReadError)", "warn", "خطای شبکه ربات تلگرام پنل (گذرا)", None),
     ("panel_db_error", r"sqlalchemy|database is locked|OperationalError|Access denied for user|Lost connection to MySQL", "critical", "خطای دیتابیس پنل", None),
     ("oom", r"out of memory|oom-kill|killed process|too many orphaned|nf_conntrack: table full", "critical", "فشار حافظه/سوکت روی سرور", None),
-    ("panel_generic_error", r"\bERROR\b|\bFATAL\b|\bfailed to\b|Traceback \(most recent call last\)", "warn", "خطای ناشناخته در لاگ", None),
+    ("panel_generic_error", r"\bERROR\b|\bFATAL\b|Traceback \(most recent call last\)", "warn", "خطای ناشناخته در لاگ", None),
 ]
 
 _COMPILED = [(code, re.compile(pat, re.I), sev, title, fix) for code, pat, sev, title, fix in PATTERNS]

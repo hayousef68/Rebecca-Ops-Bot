@@ -7,7 +7,7 @@ from typing import Any
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.constants import ParseMode
 
-from . import formatting, fullcheck
+from . import formatting, fullcheck, history
 
 _HOME = [InlineKeyboardButton("🏠 منوی اصلی", callback_data="menu:home")]
 _RERUN = [InlineKeyboardButton("🔄 بررسی دوباره", callback_data="fc:run")]
@@ -37,6 +37,8 @@ async def scan(message: Any, context: Any, cfg: dict[str, Any], ssh: Any, panel:
     context.user_data.pop("fc_pending", None)
     if len(fixes) > 1:
         rows.append([InlineKeyboardButton(f"🩹 رفع همه ({len(fixes)})", callback_data="fc:ask:all")])
+    if result["issues"]:
+        rows.append([InlineKeyboardButton("🙈 این وضعیت عمدی است؛ نادیده بگیر", callback_data="fc:ignmenu")])
     for chunk in formatting.split_text(fullcheck.format_result(result)):
         await message.reply_text(chunk, parse_mode=ParseMode.HTML)
     await message.reply_text("کدام را رسیدگی کنم؟" if rows else "ایرادی برای رسیدگی نیست.",
@@ -48,6 +50,20 @@ async def handle(query: Any, context: Any, cfg: dict[str, Any], ssh: Any, panel:
     fixes = context.user_data.get("fc_fixes") or {}
     if data == "fc:run":
         await scan(query.message, context, cfg, ssh, panel)
+    elif data == "fc:ignmenu":
+        issues = list(context.bot_data.get("fc_issues", {}).values())[-15:]
+        rows = [[InlineKeyboardButton(f"🙈 {i['title']}"[:60], callback_data=f"fc:ign:{i['key']}")] for i in issues]
+        await query.message.reply_text("کدام مورد را نادیده بگیرم؟ (بعداً با /ignored برمی‌گردد)",
+                                       reply_markup=InlineKeyboardMarkup([*rows, _HOME]))
+    elif data.startswith("fc:ign:"):
+        key = data.split(":", 2)[2]
+        issue = context.bot_data.get("fc_issues", {}).get(key)
+        if issue:
+            await asyncio.to_thread(history.set_ignored, cfg, key, issue["title"])
+            await query.message.reply_text(f"🙈 نادیده گرفته شد: {issue['title']}")
+    elif data.startswith("fc:unign:"):
+        await asyncio.to_thread(history.set_ignored, cfg, data.split(":", 2)[2], None)
+        await query.message.reply_text("↩️ دوباره بررسی می‌شود.")
     elif data.startswith("fc:ask:"):
         key = data.split(":", 2)[2]
         known = {**context.bot_data.get("fc_alert_fixes", {}), **fixes}
