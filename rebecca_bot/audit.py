@@ -288,9 +288,13 @@ def run_audit(
     orphans_xray = rt.orphan_xray_procs(cfg, probes, active_nodes)
     for o in orphans_xray:
         # xray belonging to an orphan unit will be removed by stopping that unit; report separately for clarity.
-        report.add(Finding("warn", "orphan_xray", f"پردازش Xray یتیم روی {o['server_alias']}",
+        leftover = o["kind"] == "leftover"
+        report.add(Finding("warn", "orphan_xray" if leftover else "xray_unverified",
+                           f"پردازش Xray یتیم روی {o['server_alias']}" if leftover
+                           else f"Xrayِ بدون والد روی {o['server_alias']} (مالکیت نامشخص؛ دستی بررسی کنید)",
                            f"pid={o['pid']} ppid={o['ppid']} unit={o['unit'] or '?'} ports={o['ports']}",
-                           server=o["server_alias"], fixable=True, fix_kind="orphans"))
+                           server=o["server_alias"], target=str(o["pid"]), fixable=leftover,
+                           fix_kind="orphans" if leftover else None))
 
     # ---- active nodes: config + runtime ---------------------------------
     node_configs: dict[int, dict[str, Any]] = {}

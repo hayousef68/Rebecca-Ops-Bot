@@ -30,7 +30,6 @@ def fix_orphan_services(cfg: dict[str, Any], ssh: SSHManager, report: AuditRepor
     """
     messages: list[str] = []
     active_units = _active_units(report)
-    active_agent_pids = {int(info["agent"]["pid"]) for info in report.runtime.values() if info.get("agent")}
     orphan_agents = rt.orphan_agents(report.probes, report.active_nodes)
     stopped_units: set[str] = set()
     for o in orphan_agents:
@@ -58,18 +57,22 @@ def fix_orphan_services(cfg: dict[str, Any], ssh: SSHManager, report: AuditRepor
         server["alias"] = alias
         probe = probe_server(cfg, ssh, server)
         report.probes[alias] = probe
-        for p in probe.get("interesting_procs", []):
-            if not rt.is_xray_proc(p):
+        for o in rt.orphan_xray_procs(cfg, {alias: probe}, report.active_nodes):
+            # Fresh probe, provable leftovers only; anything unmanaged is left alone.
+            if o["kind"] != "leftover" or o["unit"] in active_units:
                 continue
-            if int(p.get("pid") or 0) in active_agent_pids:
-                continue
-            if int(p.get("ppid") or 0) in active_agent_pids:
-                continue
-            if p.get("unit") in active_units:
-                continue
-            pid = int(p["pid"])
-            ssh.run(server, f"kill -TERM {pid} 2>/dev/null || true; sleep 1; kill -KILL {pid} 2>/dev/null || true", timeout=20)
-            messages.append(f"KILLED orphan xray pid={pid} on {alias} (unit={p.get('unit') or '?'})")
+            pid, ppid = int(o["pid"]), int(o["ppid"] or 0)
+            # Re-check on the host right before killing: the pid may have been reused or re-parented.
+            cmd = (
+                f'if [ "$(ps -o ppid= -p {pid} | tr -d " ")" = "{ppid}" ] && ps -o args= -p {pid} | grep -q xray; '
+                f"then kill -TERM {pid}; sleep 1; kill -0 {pid} 2>/dev/null && kill -KILL {pid}; echo killed; "
+                "else echo changed; fi"
+            )
+            res = ssh.run(server, cmd, timeout=20)
+            if "killed" in res.stdout:
+                messages.append(f"KILLED orphan xray pid={pid} on {alias} (unit={o['unit'] or '?'})")
+            else:
+                messages.append(f"SKIP xray pid={pid} on {alias}: process changed since scan")
     return messages
 
 

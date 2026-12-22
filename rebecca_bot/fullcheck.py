@@ -93,6 +93,14 @@ def _issue(cfg: dict[str, Any], f: Any) -> dict[str, Any]:
     }
 
 
+_LAST: dict[str, Any] = {"time": 0.0, "result": None}
+
+
+def cached(max_age: float) -> dict[str, Any] | None:
+    import time
+    return _LAST["result"] if time.time() - _LAST["time"] < max_age else None
+
+
 def run(cfg: dict[str, Any], ssh: Any, panel: Any) -> dict[str, Any]:
     report = ops.get_report(cfg, ssh, panel, check_runtime=True)
     order = {"critical": 0, "warn": 1}
@@ -115,7 +123,10 @@ def run(cfg: dict[str, Any], ssh: Any, panel: Any) -> dict[str, Any]:
         else:
             mark = "⚪️" if panel_down and i >= _WITHOUT_PANEL else "✅"
         sections.append((mark, name, len(hits)))
-    return {"report": report, "ignored": len(ignored), "sections": sections, "issues": [{**_issue(cfg, f), "symptoms": symptoms.get((f.code, f.server, f.node_id, f.target), [])} for f in roots]}
+    import time
+    result = {"report": report, "ignored": len(ignored), "sections": sections, "issues": [{**_issue(cfg, f), "symptoms": symptoms.get((f.code, f.server, f.node_id, f.target), [])} for f in roots]}
+    _LAST.update(time=time.time(), result=result)
+    return result
 
 
 def apply(cfg: dict[str, Any], ssh: Any, panel: Any, keys: list[str]) -> list[str]:

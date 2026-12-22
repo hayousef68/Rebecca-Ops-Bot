@@ -201,5 +201,66 @@ class RealityTests(unittest.TestCase):
         self.assertIn("❓", self._apply(after_blip=True)[-1])
 
 
+class DebugRegressionTests(unittest.TestCase):
+    """Bugs found while auditing the AI, orphan-xray and log-scanner sections."""
+
+    def test_ai_cannot_run_mutating_commands_unasked(self):
+        from rebecca_bot.ai_agent import is_safe_readonly_cmd as ok
+        for cmd in ["date -s 2000", "hostname pwned", "ip link set eth0 down", "ip route del default", "ss -K dst 1.2.3.4",
+                    "journalctl --vacuum-size=1M", "dmesg -C", "cat /etc/backpack/../shadow", "tail /etc/shadow",
+                    "ls /root/.ssh", "curl -I http://attacker.example/", "ping -c 100000 8.8.8.8", "tail -f /var/log/syslog",
+                    "systemctl restart nginx", "ps aux | sh"]:
+            self.assertFalse(ok(cmd), cmd)
+
+    def test_ai_can_still_run_normal_diagnostics(self):
+        from rebecca_bot.ai_agent import is_safe_readonly_cmd as ok
+        for cmd in ["ss -ltnp", "df -h", "systemctl status nginx --no-pager", "journalctl -u rebecca -n 50 --no-pager",
+                    "ip route show", "ping -c 3 8.8.8.8", "dmesg -T", "cat /etc/backpack/node1.toml", "tail -n 50 /var/log/syslog"]:
+            self.assertTrue(ok(cmd), cmd)
+
+    def test_secrets_are_redacted_before_reaching_the_ai(self):
+        from rebecca_bot.safecmd import redact
+        out = redact('token = "abcd1234efgh" Authorization: Bearer xyz987654')
+        self.assertNotIn("abcd1234", out)
+        self.assertNotIn("xyz987654", out)
+
+    AGENT = dict(pid=10, ppid=1, args="/usr/local/bin/rebecca-node", exe="/usr/local/bin/rebecca-node", ports=[62050], unit="rebecca-node")
+    XRAY = dict(pid=11, ppid=10, exe="/usr/local/bin/xray", args="xray run -config stdin:", ports=[443], unit="rebecca-node")
+
+    def _orphans(self, procs, address="1.1.1.1"):
+        from rebecca_bot import runtime as rt
+        cfg = {"servers": {"f1": {"host": "1.1.1.1", "role": "foreign"}}}
+        node = {"id": 1, "address": address, "port": 62050, "status": "connected"}
+        return [(o["pid"], o["kind"]) for o in rt.orphan_xray_procs(cfg, {"f1": {"interesting_procs": procs}}, [node])]
+
+    def test_other_xray_programs_are_not_orphans(self):
+        xui = dict(pid=20, ppid=1, exe="/usr/local/x-ui/bin/xray-linux-amd64", args="xray-linux-amd64 -c c.json", ports=[2053], unit="x-ui")
+        py = dict(pid=30, ppid=1, exe="/opt/xray-panel/venv/bin/python3", args="python3 app.py", ports=[8080], unit="xraypanel")
+        self.assertEqual(self._orphans([self.AGENT, self.XRAY, xui, py]), [])
+
+    def test_domain_address_does_not_make_live_xray_an_orphan(self):
+        self.assertEqual(self._orphans([self.AGENT, self.XRAY], address="node.example.com"), [])
+
+    def test_real_leftover_is_found_and_unknown_is_not_auto_fixable(self):
+        old = dict(pid=40, ppid=1, args="/usr/local/bin/rebecca-node", exe="/usr/local/bin/rebecca-node", ports=[62051], unit="rebecca-node-old")
+        oldx = dict(self.XRAY, pid=41, ppid=40, unit="rebecca-node-old")
+        lone = dict(self.XRAY, pid=50, ppid=1, unit="")
+        self.assertEqual(self._orphans([self.AGENT, self.XRAY, old, oldx, lone]), [(41, "leftover"), (50, "suspect")])
+
+    def test_normal_log_lines_are_not_errors(self):
+        for line in ["INFO sqlalchemy.engine.Engine SELECT nodes.id FROM nodes",
+                     'level=info msg="request done" error=<nil> status=200',
+                     "xray[1]: [Info] app/proxyman: no error, user connected"]:
+            self.assertIsNone(errors.classify_line(line), line)
+
+    def test_real_db_errors_are_found(self):
+        for line in ["Can't connect to MySQL server on '127.0.0.1'", "sqlalchemy.exc.OperationalError: connection refused"]:
+            self.assertEqual(errors.classify_line(line)[0], "panel_db_error", line)
+
+    def test_busy_port_in_panel_is_not_a_tunnel_fix(self):
+        ev = errors.scan_errors({"a": {"unit_logs": {"rebecca": {"lines": ["address already in use"]}}}})[0]
+        self.assertEqual((ev.code, ev.fix_kind), ("port_in_use", None))
+
+
 if __name__ == "__main__":
     unittest.main()

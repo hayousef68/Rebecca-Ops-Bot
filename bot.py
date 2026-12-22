@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import logging
 import traceback
 from typing import Any
@@ -131,6 +132,10 @@ def _render_main_menu(cfg: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
     )
     kb = InlineKeyboardMarkup([
         [InlineKeyboardButton("🧭 بررسی صفر تا صد و رفع", callback_data="fc:run")],
+        [
+            InlineKeyboardButton("📜 تاریخچه ایرادها", callback_data="menu:history"),
+            InlineKeyboardButton("🙈 نادیده‌ها", callback_data="menu:ignored"),
+        ],
         [
             InlineKeyboardButton("💬 دستیار هوشمند (چت و عیب‌یابی AI)", callback_data="menu:ai"),
         ],
@@ -572,6 +577,14 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await fullcheck_ui.handle(query, context, cfg, *_ctx(cfg))
         return
 
+    if data == "menu:history":
+        await cmd_history(update, context)
+        return
+
+    if data == "menu:ignored":
+        await cmd_ignored(update, context)
+        return
+
     if data == "menu:ai":
         if not await _enter_ai_mode(update, context):
             return
@@ -607,8 +620,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data.startswith("ai:exec:"):
         aid = data.split(":", 2)[2]
         act = (context.user_data.get("ai_pending") or {}).pop(aid, None)
-        if not act:
-            await query.message.reply_text("⚠️ این اقدام قبلاً اجرا یا منقضی شده است.", reply_markup=_ai_footer_kb())
+        if not act or time.time() - act.created_at > 900:
+            await query.message.reply_text("⚠️ این اقدام قبلاً اجرا یا منقضی شده است؛ دوباره از دستیار بخواهید.", reply_markup=_ai_footer_kb())
             return
         wait = await query.message.reply_text(f"⏳ در حال اجرا: <b>{formatting.esc(act.label)}</b> ...", parse_mode=ParseMode.HTML)
         ssh, panel = _ctx(cfg)

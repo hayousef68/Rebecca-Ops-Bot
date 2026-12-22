@@ -34,9 +34,9 @@ PATTERNS: list[tuple[str, str, str, str, str | None]] = [
     ("tunnel_not_answering", r"still not answering|nothing is answering", "warn", "پورت سمت خارج تانل پاسخ نمی‌دهد", None),
     ("node_grpc", r"node gRPC dial failed|failed to dial node|rpc error: code = Unavailable", "critical", "ارتباط gRPC پنل با نود برقرار نیست", "restart_agent"),
     ("panel_telegram_network", r"telegram\.error\.NetworkError|httpx\.(ConnectError|ReadError)|httpcore\.(ConnectError|ReadError)", "warn", "خطای شبکه ربات تلگرام پنل (گذرا)", None),
-    ("panel_db_error", r"sqlalchemy|database is locked|OperationalError|Access denied for user|Lost connection to MySQL", "critical", "خطای دیتابیس پنل", None),
+    ("panel_db_error", r"sqlalchemy\.exc\.|database is locked|OperationalError|Access denied for user|Lost connection to MySQL|Can't connect to MySQL|MySQL server has gone away|Too many connections", "critical", "خطای دیتابیس پنل", None),
     ("oom", r"out of memory|oom-kill|killed process|too many orphaned|nf_conntrack: table full", "critical", "فشار حافظه/سوکت روی سرور", None),
-    ("panel_generic_error", r"\bERROR\b|\bFATAL\b|Traceback \(most recent call last\)", "warn", "خطای ناشناخته در لاگ", None),
+    ("panel_generic_error", r"(?-i:\bERROR\b|\bFATAL\b)|level=error|\"level\":\s*\"error\"|\[error\]|Traceback \(most recent call last\)", "warn", "خطای ناشناخته در لاگ", None),
 ]
 
 _COMPILED = [(code, re.compile(pat, re.I), sev, title, fix) for code, pat, sev, title, fix in PATTERNS]
@@ -68,6 +68,9 @@ def scan_errors(probes: dict[str, dict[str, Any]], panel: Any | None = None, ops
     grouped: dict[tuple[str, str, str], ErrorEvent] = {}
 
     def add(server: str, unit: str, line: str, code: str, sev: str, title: str, fix: str | None) -> None:
+        if code == "tunnel_bind" and not unit.startswith("backpack") and unit != "dmesg":
+            # A busy port in the panel or a node is not a tunnel problem; never "fix" it as one.
+            code, sev, title, fix = "port_in_use", "warn", "پورت قبلاً توسط پردازش دیگری گرفته شده", None
         key = (server, unit, code)
         ev = grouped.get(key)
         if ev is None:

@@ -15,7 +15,9 @@ def proc_basename(proc: dict[str, Any]) -> str:
 
 
 def is_xray_proc(proc: dict[str, Any]) -> bool:
-    return proc_basename(proc) == "xray" or "/xray" in (proc.get("exe") or "")
+    """The xray binary itself, not any program whose path merely contains "xray"."""
+    names = (proc_basename(proc), os.path.basename(proc.get("exe") or ""))
+    return any(n == "xray" or n.startswith(("xray-linux", "xray-core")) for n in names)
 
 
 def is_agent_proc(proc: dict[str, Any]) -> bool:
@@ -118,31 +120,55 @@ def orphan_agents(probes: dict[str, dict[str, Any]], active_nodes: list[dict[str
     return out
 
 
+def active_agent_pids(cfg: dict[str, Any], probe: dict[str, Any], alias: str, active_nodes: list[dict[str, Any]]) -> set[int]:
+    """Agents serving an active node. A node whose address does not map to a known
+    server is matched by port on every server, which can only make us kill less."""
+    pids: set[int] = set()
+    for node in active_nodes:
+        if node.get("status") == "deleted":
+            continue
+        srv = node_server(cfg, node)
+        if srv and srv["alias"] != alias:
+            continue
+        agent = find_agent_for_node(probe, node)
+        if agent:
+            pids.add(int(agent["pid"]))
+    return pids
+
+
 def orphan_xray_procs(cfg: dict[str, Any], probes: dict[str, dict[str, Any]], active_nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """xray processes that are not children of an active node's rebecca-node."""
+    """Xray processes left behind by Rebecca.
+
+    kind="leftover": provably Rebecca's (child of an inactive rebecca-node, or in a rebecca unit).
+    kind="suspect":  parentless and started with a stdin config; probably Rebecca's, never auto-fixed.
+    Xray run by anything else (x-ui, standalone services) is not reported at all.
+    """
     out: list[dict[str, Any]] = []
     for alias, probe in probes.items():
-        active_agent_pids: set[int] = set()
-        for node in active_nodes:
-            if node.get("status") == "deleted":
-                continue
-            srv = node_server(cfg, node)
-            if not srv or srv["alias"] != alias:
-                continue
-            agent = find_agent_for_node(probe, node)
-            if agent:
-                active_agent_pids.add(int(agent["pid"]))
-        for proc in probe.get("interesting_procs", []):
+        procs = probe.get("interesting_procs", [])
+        by_pid = {int(p.get("pid") or 0): p for p in procs}
+        active = active_agent_pids(cfg, probe, alias, active_nodes)
+        for proc in procs:
             if not is_xray_proc(proc):
                 continue
-            if int(proc.get("ppid") or 0) in active_agent_pids:
+            ppid = int(proc.get("ppid") or 0)
+            if ppid in active:
+                continue
+            unit = proc.get("unit") or ""
+            parent = by_pid.get(ppid)
+            if (parent and is_agent_proc(parent)) or unit.startswith("rebecca-node"):
+                kind = "leftover"
+            elif ppid == 1 and "stdin:" in (proc.get("args") or ""):
+                kind = "suspect"
+            else:
                 continue
             out.append(
                 {
                     "server_alias": alias,
+                    "kind": kind,
                     "pid": proc.get("pid"),
                     "ppid": proc.get("ppid"),
-                    "unit": proc.get("unit") or "",
+                    "unit": unit,
                     "ports": proc.get("ports", []),
                     "etime": proc.get("etime"),
                     "args": proc.get("args"),
