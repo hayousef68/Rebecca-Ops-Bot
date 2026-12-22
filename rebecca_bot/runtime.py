@@ -49,6 +49,16 @@ def find_xray_for_agent(probe: dict[str, Any], agent: dict[str, Any]) -> dict[st
     return None
 
 
+def missing_server_message(cfg: dict[str, Any], node: dict[str, Any]) -> str:
+    known = "، ".join(f"{a}={s.get('host')}" for a, s in cfg.get("servers", {}).items()) or "هیچ سروری ثبت نشده"
+    return (
+        f"سرور نود {node.get('id')} با آدرس {node.get('address')} در ربات ثبت نشده است.\n"
+        f"سرورهای ثبت‌شده: {known}\n"
+        "راه‌حل: از ⚙️ تنظیمات ← سرورها، همین سرور را با آدرس بالا (یا دامنه‌ای که به آن اشاره می‌کند) "
+        "و اطلاعات SSH اضافه کنید."
+    )
+
+
 def node_server(cfg: dict[str, Any], node: dict[str, Any]) -> dict[str, Any] | None:
     srv = server_by_host(cfg, node.get("address", ""))
     return srv

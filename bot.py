@@ -20,6 +20,7 @@ from telegram.ext import (
 )
 
 from rebecca_bot import fullcheck_ui, history, monitor
+from rebecca_bot import runtime as rt
 from rebecca_bot import ai_agent, fixer, formatting, heal, ops, phpmyadmin, settings_ui, wireguard
 from rebecca_bot.config import ai_settings, audit_settings, is_ai_configured, is_panel_configured, load_config
 from rebecca_bot.panel import PanelDB
@@ -998,6 +999,11 @@ async def wg_choose_node(update: Update, context: ContextTypes.DEFAULT_TYPE):
     cfg = context.application.bot_data["cfg"]
     ssh, panel = _ctx(cfg)
     try:
+        node = next((n for n in await asyncio.to_thread(panel.nodes) if n["id"] == node_id), None)
+        if node and not rt.node_server(cfg, node):
+            # Fail now, not after the user has pasted the config and confirmed.
+            await query.message.reply_text(f"❌ {formatting.esc(rt.missing_server_message(cfg, node))}", reply_markup=_home_kb())
+            return ConversationHandler.END
         node_cfg = await asyncio.to_thread(panel.node_config, node_id)
     except Exception as exc:  # noqa: BLE001
         await query.message.reply_text(f"❌ {formatting.esc(str(exc))}")

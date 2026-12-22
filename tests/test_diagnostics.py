@@ -262,5 +262,39 @@ class DebugRegressionTests(unittest.TestCase):
         self.assertEqual((ev.code, ev.fix_kind), ("port_in_use", None))
 
 
+class ServerMatchTests(unittest.TestCase):
+    """Reported: 'no configured server matches node address 95.216.159.112'."""
+
+    def setUp(self):
+        from rebecca_bot import config
+        self.config = config
+        config._DNS_CACHE.clear()
+        self.orig = config._resolve
+        config._resolve = lambda h: frozenset({"95.216.159.112"}) if h == "fi.example.com" else self.orig(h)
+
+    def tearDown(self):
+        self.config._resolve = self.orig
+
+    def test_spaces_and_case_do_not_break_matching(self):
+        cfg = {"servers": {"fi": {"host": " 95.216.159.112 "}, "d": {"host": "Node.Example.COM"}}}
+        self.assertEqual(self.config.server_by_host(cfg, "95.216.159.112")["alias"], "fi")
+        self.assertEqual(self.config.server_by_host(cfg, "node.example.com")["alias"], "d")
+
+    def test_server_added_by_domain_matches_ip_node_address(self):
+        cfg = {"servers": {"fi": {"host": "fi.example.com"}}}
+        self.assertEqual(self.config.server_by_host(cfg, "95.216.159.112")["alias"], "fi")
+
+    def test_different_ips_never_match_and_never_hit_dns(self):
+        self.config._resolve = lambda h: (_ for _ in ()).throw(AssertionError("DNS used"))
+        self.assertIsNone(self.config.server_by_host({"servers": {"a": {"host": "1.2.3.4"}}}, "5.6.7.8"))
+
+    def test_unregistered_server_error_is_actionable(self):
+        from rebecca_bot import runtime as rt
+        msg = rt.missing_server_message({"servers": {"a": {"host": "1.2.3.4"}}}, {"id": 21, "address": "95.216.159.112"})
+        self.assertIn("95.216.159.112", msg)
+        self.assertIn("a=1.2.3.4", msg)
+        self.assertIn("تنظیمات", msg)
+
+
 if __name__ == "__main__":
     unittest.main()

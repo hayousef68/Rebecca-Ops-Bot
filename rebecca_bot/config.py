@@ -201,13 +201,63 @@ def mask_secret(value: str | None, show_prefix: int = 0) -> str:
     return "••••••••"
 
 
+_DNS_CACHE: dict[str, tuple[float, frozenset[str]]] = {}
+
+
+def _norm_host(host: str) -> str:
+    return (host or "").strip().strip("[]").rstrip(".").lower()
+
+
+def _is_ip(host: str) -> bool:
+    import ipaddress
+
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
+
+
+def _resolve(host: str) -> frozenset[str]:
+    """IP addresses of a host name (cached; failures are cached briefly too)."""
+    import socket
+    import time
+
+    if _is_ip(host):
+        return frozenset({host})
+    cached = _DNS_CACHE.get(host)
+    if cached and time.time() < cached[0]:
+        return cached[1]
+    try:
+        ips = frozenset(i[4][0] for i in socket.getaddrinfo(host, None))
+        ttl = 300
+    except OSError:
+        ips, ttl = frozenset(), 60
+    _DNS_CACHE[host] = (time.time() + ttl, ips)
+    return ips
+
+
 def server_by_host(cfg: dict[str, Any], host: str) -> dict[str, Any] | None:
-    host = (host or "").strip()
-    for alias, srv in cfg.get("servers", {}).items():
-        if srv.get("host") == host:
-            out = dict(srv)
-            out["alias"] = alias
-            return out
+    """Find the configured server for a node address.
+
+    Tolerates case, spaces and brackets, and matches a domain against an IP (either way)
+    by resolving it, since the panel and the bot may reference the same machine differently.
+    """
+    want = _norm_host(host)
+    if not want:
+        return None
+    servers = cfg.get("servers", {})
+    for alias, srv in servers.items():
+        if _norm_host(srv.get("host", "")) == want:
+            return {**srv, "alias": alias}
+    want_ips: frozenset[str] | None = None
+    for alias, srv in servers.items():
+        have = _norm_host(srv.get("host", ""))
+        if not have or (_is_ip(want) and _is_ip(have)):
+            continue  # two different literal IPs can never match
+        want_ips = _resolve(want) if want_ips is None else want_ips
+        if want_ips & _resolve(have):
+            return {**srv, "alias": alias}
     return None
 
 

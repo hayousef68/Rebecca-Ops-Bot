@@ -82,7 +82,7 @@ def apply_wireguard_outbound(
         raise OpsError(f"node {node_id} is deleted")
     server = rt.node_server(cfg, node)
     if not server:
-        raise OpsError(f"no configured server matches node address {node['address']}")
+        raise OpsError(rt.missing_server_message(cfg, node))
     probe = probe_server(cfg, ssh, server)
     rmap = rt.node_runtime_map(cfg, {server["alias"]: probe}, [node])
     info = rmap.get(int(node_id), {})
