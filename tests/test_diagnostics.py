@@ -296,5 +296,109 @@ class ServerMatchTests(unittest.TestCase):
         self.assertIn("تنظیمات", msg)
 
 
+class GhostTests(unittest.TestCase):
+    """Hosts and services left behind by deleted nodes."""
+
+    def _host(self, i, tag, disabled=False):
+        return {"id": i, "remark": f"h{i}", "address": "a.example", "port": 443, "inbound_tag": tag, "is_disabled": disabled}
+
+    def test_host_on_unserved_tag_is_a_ghost(self):
+        from rebecca_bot import ghosts
+        hosts = [self._host(1, "vless-tcp"), self._host(2, "old-tag"), self._host(3, "old-tag", disabled=True)]
+        self.assertEqual([h["id"] for h in ghosts.ghost_hosts(hosts, {"vless-tcp"}, True)], [2])
+
+    def test_never_guess_when_a_node_config_is_missing(self):
+        from rebecca_bot import ghosts
+        self.assertEqual(ghosts.ghost_hosts([self._host(2, "old-tag")], {"vless-tcp"}, configs_complete=False), [])
+        self.assertEqual(ghosts.ghost_hosts([self._host(2, "old-tag")], set(), True), [])
+
+    def _unit(self, text, active="inactive", name="rebecca-node-old.service"):
+        return {"unit": name, "enabled": "enabled", "active": active,
+                "path": f"/etc/systemd/system/{name}", "text": text}
+
+    def _ghost_units(self, unit):
+        from rebecca_bot import ghosts
+        node = {"id": 1, "port": 62050, "status": "connected"}
+        return ghosts.ghost_units({"f1": {"node_units": [unit]}}, [node], {"f1": set()}, {1: "f1"})
+
+    def test_stopped_unit_with_foreign_port_is_a_ghost(self):
+        self.assertEqual(len(self._ghost_units(self._unit("Environment=SERVICE_PORT=62099"))), 1)
+
+    def test_unit_of_an_active_node_is_never_a_ghost(self):
+        self.assertEqual(self._ghost_units(self._unit("Environment=SERVICE_PORT=62050")), [])
+
+    def test_running_or_undeterminable_unit_is_left_alone(self):
+        self.assertEqual(self._ghost_units(self._unit("Environment=SERVICE_PORT=62099", active="active")), [])
+        self.assertEqual(self._ghost_units(self._unit("ExecStart=/usr/bin/rebecca-node")), [])
+
+    def test_unsafe_unit_path_is_ignored(self):
+        bad = self._unit("Environment=SERVICE_PORT=62099")
+        bad["path"] = "/etc/systemd/system/rebecca-node-old.service; rm -rf /"
+        self.assertEqual(self._ghost_units(bad), [])
+
+    def test_host_delete_backs_up_first_and_uses_a_transaction(self):
+        from rebecca_bot.panel import PanelDB
+        queries = []
+        panel = PanelDB.__new__(PanelDB)
+        panel.query = lambda sql: queries.append(sql) or []
+        panel.scalar = lambda sql: queries.append(sql) or "0"
+        tag, left = panel.delete_hosts_with_backup([5, 3, "3"])
+        self.assertEqual(left, 0)
+        self.assertTrue(queries[0].startswith("CREATE TABLE hosts_opsbot_bak_"))
+        self.assertIn("IN (3,5)", queries[0])
+        self.assertTrue(queries[1].startswith("START TRANSACTION") and queries[1].rstrip().endswith("COMMIT;"))
+
+    def test_fix_for_ghost_unit_refuses_a_running_unit_and_backs_up(self):
+        f = Finding("warn", "ghost_unit", "t", server="f1",
+                    target="rebecca-node-old.service|/etc/systemd/system/rebecca-node-old.service")
+        script = fullcheck._plan({"servers": {}}, f)[2]
+        self.assertLess(script.index("is-active"), script.index("cp -a"))
+        self.assertLess(script.index("cp -a"), script.index("rm -f"))
+
+
+class GhostCleanupFlowTests(unittest.TestCase):
+    NODE = {"id": 1, "name": "n", "address": "1.1.1.1", "port": 62050, "api_port": 0, "status": "connected",
+            "xray_status": "running", "agent_status": "ok", "xray_config_mode": "", "desired_revision": 1,
+            "applied_revision": 1, "message": "", "last_seen_at": None}
+
+    def _env(self):
+        import tempfile
+        state = {"hosts": [(1, "vless-tcp"), (2, "old-tag")], "deleted": []}
+        node = self.NODE
+
+        class SSH:
+            def run_python_json(self, server, script, timeout):
+                if "create_connection" in script:
+                    return [{"id": 1, "dns": True, "open": True, "ms": 5}]
+                return {"health": {"disks": [{"mount": "/", "used": 10}]}}
+
+        class Panel:
+            def snapshot(self_):
+                host = lambda i, t: {"id": i, "remark": f"h{i}", "address": "a", "port": 443, "inbound_tag": t,
+                                     "is_disabled": False, "security": "", "alpn": ""}
+                return {"nodes": [node], "configs": {1: {"inbounds": [{"tag": "vless-tcp"}]}}, "ops": [],
+                        "inbounds": [{"id": 1, "tag": "vless-tcp", "uplink": 0, "downlink": 0, "usage_coefficient": 1}],
+                        "hosts": [host(i, t) for i, t in state["hosts"]], "actions": [], "phpmyadmin": {}}
+
+            def delete_hosts_with_backup(self_, ids):
+                state["deleted"] = list(ids)
+                state["hosts"] = [h for h in state["hosts"] if h[0] not in ids]
+                return "20261223000000", 0
+
+        cfg = {"panel": {"ssh": {"host": "9.9.9.9"}}, "servers": {"f1": {"host": "1.1.1.1", "role": "foreign"}},
+               "_path": tempfile.mkdtemp() + "/c.json"}
+        return cfg, SSH(), Panel(), state
+
+    def test_only_the_ghost_host_is_deleted_and_result_is_verified(self):
+        cfg, ssh, panel, state = self._env()
+        result = fullcheck.run(cfg, ssh, panel)
+        issue = next(i for i in result["issues"] if i["code"] == "ghost_host")
+        out = fullcheck.apply(cfg, ssh, panel, [issue["key"]])
+        self.assertEqual(state["deleted"], [2])
+        self.assertTrue(any("حذف شد" in l for l in out))
+        self.assertTrue(out[-1].startswith("✅ برطرف شد"), out)
+        self.assertNotIn("ghost_host", [i["code"] for i in fullcheck.run(cfg, ssh, panel)["issues"]])
+
+
 if __name__ == "__main__":
     unittest.main()

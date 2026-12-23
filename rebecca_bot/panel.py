@@ -64,8 +64,6 @@ SELECT '===NODES===';
 SELECT id,name,address,port,api_port,status,xray_status,agent_status,xray_config_mode,desired_revision,applied_revision,LEFT(COALESCE(message,''),180),last_seen_at FROM nodes ORDER BY id;
 SELECT '===CFGS===';
 SELECT id, REPLACE(REPLACE(TO_BASE64(xray_config),CHAR(10),''),CHAR(13),'') FROM nodes WHERE status != 'deleted' AND xray_config IS NOT NULL;
-SELECT '===DELETED_CFGS===';
-SELECT id, REPLACE(REPLACE(TO_BASE64(xray_config),CHAR(10),''),CHAR(13),'') FROM nodes WHERE status = 'deleted' AND xray_config IS NOT NULL;
 SELECT '===OPS===';
 SELECT id,operation_type,node_id,status,attempts,LEFT(REPLACE(REPLACE(COALESCE(last_error,''),CHAR(10),' '),CHAR(13),' '),240),created_at,updated_at FROM node_operations ORDER BY id DESC LIMIT 200;
 SELECT '===INBOUNDS===';
@@ -101,7 +99,6 @@ SELECT phpmyadmin_enabled,phpmyadmin_port,phpmyadmin_path,COALESCE(phpmyadmin_pu
                 "applied_revision": int(r[10] or 0), "message": r[11] or "", "last_seen_at": r[12],
             })
         configs: dict[int, dict[str, Any]] = {}
-        deleted_configs: dict[int, dict[str, Any]] = {}
         for r in sections.get("CFGS", []):
             if len(r) < 2 or not r[1]:
                 continue
@@ -109,14 +106,6 @@ SELECT phpmyadmin_enabled,phpmyadmin_port,phpmyadmin_path,COALESCE(phpmyadmin_pu
                 nid = int(r[0] or 0)
                 cfg = json.loads(base64.b64decode("".join(str(r[1]).split())).decode("utf-8"))
                 configs[nid] = cfg
-            except Exception:  # noqa: BLE001
-                continue
-        for r in sections.get("DELETED_CFGS", []):
-            if len(r) < 2 or not r[1]:
-                continue
-            try:
-                nid = int(r[0] or 0)
-                deleted_configs[nid] = json.loads(base64.b64decode("".join(str(r[1]).split())).decode("utf-8"))
             except Exception:  # noqa: BLE001
                 continue
         self._cfg_cache.update(configs)
@@ -165,8 +154,8 @@ SELECT phpmyadmin_enabled,phpmyadmin_port,phpmyadmin_path,COALESCE(phpmyadmin_pu
             "phpmyadmin_login_mode": (sections["SETTINGS"][0][4] or "") if sections.get("SETTINGS") else "",
         }
         return {
-            "nodes": nodes, "configs": configs, "deleted_configs": deleted_configs, "ops": ops,
-            "inbounds": inbounds, "hosts": hosts, "actions": actions, "settings": settings,
+            "nodes": nodes, "configs": configs, "ops": ops, "inbounds": inbounds,
+            "hosts": hosts, "actions": actions, "settings": settings,
         }
 
     # ---- nodes -----------------------------------------------------------
@@ -267,29 +256,6 @@ SELECT phpmyadmin_enabled,phpmyadmin_port,phpmyadmin_path,COALESCE(phpmyadmin_pu
             for r in rows
         ]
 
-    def delete_hosts(self, ids: list[int]) -> int:
-        """Delete host rows (and their service links). Returns number of hosts removed."""
-        clean = sorted({int(x) for x in ids if int(x) > 0})
-        if not clean:
-            return 0
-        in_list = ",".join(str(x) for x in clean)
-        # service_hosts may not exist on every panel build; host deletion must still work.
-        try:
-            self.query(f"DELETE FROM service_hosts WHERE host_id IN ({in_list})")
-        except PanelError:
-            pass
-        rows = self.query(f"DELETE FROM hosts WHERE id IN ({in_list}); SELECT ROW_COUNT();")
-        return int(rows[-1][0] or 0) if rows and rows[-1] else 0
-
-    def delete_inbounds(self, ids: list[int]) -> int:
-        """Delete inbound rows by id. Returns number of rows removed."""
-        clean = sorted({int(x) for x in ids if int(x) > 0})
-        if not clean:
-            return 0
-        in_list = ",".join(str(x) for x in clean)
-        rows = self.query(f"DELETE FROM inbounds WHERE id IN ({in_list}); SELECT ROW_COUNT();")
-        return int(rows[-1][0] or 0) if rows and rows[-1] else 0
-
     def services(self) -> list[dict[str, Any]]:
         rows = self.query("SELECT id,name,used_traffic FROM services ORDER BY id")
         return [{"id": int(r[0] or 0), "name": r[1] or "", "used_traffic": int(r[2] or 0)} for r in rows]
@@ -349,6 +315,29 @@ SELECT phpmyadmin_enabled,phpmyadmin_port,phpmyadmin_path,COALESCE(phpmyadmin_pu
                 }
             )
         return out
+
+    def delete_hosts_with_backup(self, ids: list[int]) -> tuple[str, int]:
+        """Back the rows up inside the database, then delete them atomically.
+
+        Returns (backup table suffix, rows still present). Restore with
+        INSERT INTO hosts SELECT * FROM hosts_opsbot_bak_<suffix>.
+        """
+        import time
+
+        ids = sorted({int(i) for i in ids})
+        if not ids:
+            return "", 0
+        lst, tag = ",".join(str(i) for i in ids), time.strftime("%Y%m%d%H%M%S")
+        self.query(
+            f"CREATE TABLE hosts_opsbot_bak_{tag} AS SELECT * FROM hosts WHERE id IN ({lst});"
+            f"CREATE TABLE service_hosts_opsbot_bak_{tag} AS SELECT * FROM service_hosts WHERE host_id IN ({lst});"
+        )
+        # Single transaction: a failure leaves both tables untouched.
+        self.query(
+            f"START TRANSACTION; DELETE FROM service_hosts WHERE host_id IN ({lst}); "
+            f"DELETE FROM hosts WHERE id IN ({lst}); COMMIT;"
+        )
+        return tag, int(self.scalar(f"SELECT COUNT(*) FROM hosts WHERE id IN ({lst})") or 0)
 
     def mark_operation_done(self, op_id: int) -> None:
         self.query(

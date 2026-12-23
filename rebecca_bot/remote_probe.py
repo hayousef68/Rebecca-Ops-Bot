@@ -151,18 +151,20 @@ for u in units:
 out["listeners"] = listeners
 out["interesting_procs"] = interesting
 out["units"] = units
-
-# rebecca-node units that are still enabled, even when their process is not running
-# (typical leftover of a deleted node that would come back on reboot).
-enabled_node_units = []
-for l in sh("systemctl list-unit-files --type=service --state=enabled --plain --no-legend 2>/dev/null").splitlines():
+node_units = []
+for l in sh("systemctl list-unit-files 'rebecca-node*' --type=service --no-legend 2>/dev/null").splitlines():
     p = l.split()
-    if not p:
+    if len(p) < 2 or not re.fullmatch(r"rebecca-node[A-Za-z0-9_.@-]*\.service", p[0]):
         continue
-    u = p[0][:-8] if p[0].endswith(".service") else p[0]
-    if u.startswith("rebecca-node"):
-        enabled_node_units.append(u)
-out["node_units_enabled"] = sorted(set(enabled_node_units))
+    info = dict(x.split("=", 1) for x in sh("systemctl show " + p[0] + " -p ActiveState -p FragmentPath 2>/dev/null").splitlines() if "=" in x)
+    text = ""
+    if info.get("FragmentPath", "").startswith("/"):
+        try:
+            text = open(info["FragmentPath"]).read(3000)
+        except Exception:
+            pass
+    node_units.append({"unit": p[0], "enabled": p[1], "active": info.get("ActiveState", ""), "path": info.get("FragmentPath", ""), "text": text})
+out["node_units"] = node_units
 out["backpack_configs"] = bconfigs
 out["backpack_logs"] = blogs
 

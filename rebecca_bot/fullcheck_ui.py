@@ -11,6 +11,7 @@ from . import formatting, fullcheck, history
 
 _HOME = [InlineKeyboardButton("🏠 منوی اصلی", callback_data="menu:home")]
 _RERUN = [InlineKeyboardButton("🔄 بررسی دوباره", callback_data="fc:run")]
+_ORPH = [InlineKeyboardButton("🧹 یتیم‌ها", callback_data="fc:orph")]
 
 
 def issue_rows(bot_data: dict, issues: list, numbers: bool = True) -> list:
@@ -27,9 +28,11 @@ def issue_rows(bot_data: dict, issues: list, numbers: bool = True) -> list:
     return rows
 
 
-async def scan(message: Any, context: Any, cfg: dict[str, Any], ssh: Any, panel: Any) -> None:
+async def scan(message: Any, context: Any, cfg: dict[str, Any], ssh: Any, panel: Any, orphans: bool = False) -> None:
     await message.reply_text("⏳ در حال بررسی کامل پنل و همه سرورها...")
     result = await asyncio.to_thread(fullcheck.run, cfg, ssh, panel)
+    if orphans:
+        result = {**result, "issues": [i for i in result["issues"] if i["code"].startswith(fullcheck.ORPHAN_CODES)]}
     shown = result["issues"][:30]
     rows = issue_rows(context.bot_data, shown)
     fixes = {i["key"]: i["fix"] for i in shown if i["fix"]}
@@ -39,7 +42,7 @@ async def scan(message: Any, context: Any, cfg: dict[str, Any], ssh: Any, panel:
         rows.append([InlineKeyboardButton(f"🩹 رفع همه ({len(fixes)})", callback_data="fc:ask:all")])
     if result["issues"]:
         rows.append([InlineKeyboardButton("🙈 این وضعیت عمدی است؛ نادیده بگیر", callback_data="fc:ignmenu")])
-    for chunk in formatting.split_text(fullcheck.format_result(result)):
+    for chunk in formatting.split_text((fullcheck.format_orphans if orphans else fullcheck.format_result)(result)):
         await message.reply_text(chunk, parse_mode=ParseMode.HTML)
     await message.reply_text("کدام را رسیدگی کنم؟" if rows else "ایرادی برای رسیدگی نیست.",
                              reply_markup=InlineKeyboardMarkup([*rows, _RERUN, _HOME]))
@@ -50,6 +53,8 @@ async def handle(query: Any, context: Any, cfg: dict[str, Any], ssh: Any, panel:
     fixes = context.user_data.get("fc_fixes") or {}
     if data == "fc:run":
         await scan(query.message, context, cfg, ssh, panel)
+    elif data == "fc:orph":
+        await scan(query.message, context, cfg, ssh, panel, orphans=True)
     elif data == "fc:ignmenu":
         issues = list(context.bot_data.get("fc_issues", {}).values())[-15:]
         rows = [[InlineKeyboardButton(f"🙈 {i['title']}"[:60], callback_data=f"fc:ign:{i['key']}")] for i in issues]
