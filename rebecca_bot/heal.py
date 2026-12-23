@@ -183,9 +183,9 @@ def heal_all(cfg: dict[str, Any], ssh: SSHManager, panel: Any, report: AuditRepo
     actions: list[str] = []
     manual: list[str] = []
 
-    # 1) Orphan services / duplicate listeners
+    # 1) Orphan services / duplicate listeners / panel orphan hosts+inbounds / dangling routing
     try:
-        actions += fixer.fix_orphan_services(cfg, ssh, report)
+        actions += fixer.fix_all_orphans(cfg, ssh, panel, report)
     except Exception as exc:  # noqa: BLE001
         actions.append(f"ERROR orphan fix: {exc}")
 

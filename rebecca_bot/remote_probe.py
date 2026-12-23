@@ -151,6 +151,18 @@ for u in units:
 out["listeners"] = listeners
 out["interesting_procs"] = interesting
 out["units"] = units
+
+# rebecca-node units that are still enabled, even when their process is not running
+# (typical leftover of a deleted node that would come back on reboot).
+enabled_node_units = []
+for l in sh("systemctl list-unit-files --type=service --state=enabled --plain --no-legend 2>/dev/null").splitlines():
+    p = l.split()
+    if not p:
+        continue
+    u = p[0][:-8] if p[0].endswith(".service") else p[0]
+    if u.startswith("rebecca-node"):
+        enabled_node_units.append(u)
+out["node_units_enabled"] = sorted(set(enabled_node_units))
 out["backpack_configs"] = bconfigs
 out["backpack_logs"] = blogs
 

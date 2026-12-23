@@ -88,6 +88,10 @@ def correlate(cfg: dict[str, Any], report: Any) -> None:
     panel_down = next((f for a, f in down.items()
                        if a == "panel-host" or (cfg["servers"].get(a) or {}).get("host") == panel_host), None)
 
+    orphan_by_server: dict[str, Any] = {}
+    for f in fs:
+        if f.code in ("orphan_agent", "orphan_xray", "orphan_unit") and f.server:
+            orphan_by_server.setdefault(f.server, f)
     for f in fs:
         if f.code == "server_unreachable":
             continue
@@ -96,6 +100,9 @@ def correlate(cfg: dict[str, Any], report: Any) -> None:
             f.cause = _ident(down[alias])
         elif f.code == "panel_unreachable" and panel_down:
             f.cause = _ident(panel_down)
+        elif f.code == "duplicate_listener" and f.server in orphan_by_server:
+            # Two listeners on one port are usually the active node plus a leftover of a deleted node.
+            f.cause = _ident(orphan_by_server[f.server])
         elif f.node_id is not None and f.code.startswith(("node_", "net_")):
             root = svc.get(alias_of(f.node_id)) or (net.get(f.node_id) if f.code.startswith("node_") else None)
             if root is not None and root is not f:

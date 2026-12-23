@@ -485,7 +485,7 @@ def execute_pending_action(action: PendingAction, cfg: dict[str, Any], ssh: Any,
         report = ops.get_report(cfg, ssh, panel, check_runtime=False)
         lines: list[str] = []
         if kind in ("safe", "orphans"):
-            lines += fixer.fix_orphan_services(cfg, ssh, report)
+            lines += fixer.fix_all_orphans(cfg, ssh, panel, report)
         if kind in ("safe", "stuck"):
             lines += fixer.fix_stuck_operations(cfg, ssh, panel, report)
         if kind in ("safe", "dedupe"):

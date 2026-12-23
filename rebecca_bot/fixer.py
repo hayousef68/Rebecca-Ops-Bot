@@ -2,16 +2,21 @@ from __future__ import annotations
 
 import base64
 import datetime as dt
+import json
 import re
 import time
+from pathlib import Path
 from typing import Any
 
 from . import runtime as rt
+from . import xray
 from .audit import AuditReport, _ports_from_l3
-from .config import audit_settings
+from .config import audit_settings, panel_server
 from .panel import PanelDB
 from .remote_probe import probe_server
 from .ssh import SSHManager
+
+_UNIT = re.compile(r"^[A-Za-z0-9_.@:-]+$")
 
 
 def _active_units(report: AuditReport) -> set[str]:
@@ -23,40 +28,101 @@ def _active_units(report: AuditReport) -> set[str]:
     return units
 
 
+def _server_for(cfg: dict[str, Any], alias: str) -> dict[str, Any]:
+    """Server dict for a probe alias; 'panel-host' is not in cfg['servers']."""
+    srv = (cfg.get("servers") or {}).get(alias)
+    if srv:
+        out = dict(srv)
+        out["alias"] = alias
+        return out
+    out = panel_server(cfg)
+    out["alias"] = alias
+    return out
+
+
+def _all_host_aliases(cfg: dict[str, Any], report: AuditReport) -> list[str]:
+    aliases = list((cfg.get("servers") or {}).keys())
+    probes = report.host_probes or {}
+    for alias in probes:
+        if alias not in aliases:
+            aliases.append(alias)
+    return aliases
+
+
+def _backup_dir(cfg: dict[str, Any]) -> Path:
+    raw = audit_settings(cfg)["local_backup_dir"]
+    p = Path(raw)
+    if not p.is_absolute():
+        p = Path(cfg.get("_path", ".")).resolve().parent / p
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
 def fix_orphan_services(cfg: dict[str, Any], ssh: SSHManager, report: AuditReport) -> list[str]:
     """Stop+disable services belonging to deleted/orphan nodes and kill orphan xray.
 
-    Never touches units that belong to an active panel node.
+    Covers every host the bot knows (foreign, iran and the panel host) and never touches
+    units that belong to an active panel node.
     """
     messages: list[str] = []
     active_units = _active_units(report)
-    orphan_agents = rt.orphan_agents(report.probes, report.active_nodes)
+    host_probes = report.host_probes or report.probes
+    orphan_agents = rt.orphan_agents(host_probes, report.active_nodes)
     stopped_units: set[str] = set()
     for o in orphan_agents:
         unit = o.get("unit") or ""
-        if not unit:
+        alias = o["server_alias"]
+        server = _server_for(cfg, alias)
+        if unit and not _UNIT.match(unit):
+            messages.append(f"SKIP {unit}: unsafe unit name")
             continue
-        if unit in active_units:
-            messages.append(f"SKIP {unit}: belongs to an active node")
-            continue
-        if unit.startswith("backpack"):
-            messages.append(f"SKIP {unit}: tunnel unit")
-            continue
-        server = dict(cfg["servers"][o["server_alias"]])
-        server["alias"] = o["server_alias"]
-        res = ssh.run(server, f"systemctl stop {unit}; systemctl disable {unit} 2>&1; sleep 0.5; systemctl is-active {unit} || true", timeout=45)
-        state = res.stdout.strip().splitlines()[-1] if res.stdout.strip() else "unknown"
-        stopped_units.add(unit)
-        messages.append(f"STOPPED+DISABLED {unit} on {o['server_alias']} (was pid={o['pid']} ports={o['ports']}); now={state}")
+        if unit:
+            if unit in active_units:
+                messages.append(f"SKIP {unit}: belongs to an active node")
+                continue
+            if unit.startswith("backpack"):
+                messages.append(f"SKIP {unit}: tunnel unit")
+                continue
+            res = ssh.run(server, f"systemctl stop {unit}; systemctl disable {unit} 2>&1; sleep 0.5; systemctl is-active {unit} || true", timeout=45)
+            state = res.stdout.strip().splitlines()[-1] if res.stdout.strip() else "unknown"
+            stopped_units.add(unit)
+            messages.append(f"STOPPED+DISABLED {unit} on {alias} (was pid={o['pid']} ports={o['ports']}); now={state}")
+        else:
+            # Unit-less leftover agent: verify the pid on the host right before killing it.
+            pid = int(o["pid"])
+            cmd = (
+                f"if ps -o args= -p {pid} | grep -q rebecca-node; "
+                f"then kill -TERM {pid}; sleep 1; kill -0 {pid} 2>/dev/null && kill -KILL {pid}; echo killed; "
+                "else echo changed; fi"
+            )
+            res = ssh.run(server, cmd, timeout=20)
+            if "killed" in res.stdout:
+                messages.append(f"KILLED orphan agent pid={pid} on {alias} (no unit)")
+            else:
+                messages.append(f"SKIP agent pid={pid} on {alias}: process changed since scan")
 
-    # Kill leftover xray processes that are not children of an active agent.
-    for alias, srv in cfg["servers"].items():
-        if srv["role"] != "foreign":
+    # Units still enabled for deleted nodes although no process is running (would return on reboot).
+    for alias in _all_host_aliases(cfg, report):
+        probe = host_probes.get(alias, {})
+        for unit in probe.get("node_units_enabled") or []:
+            unit = str(unit)
+            if not unit.startswith("rebecca-node") or not _UNIT.match(unit):
+                continue
+            if unit in active_units or unit in stopped_units:
+                continue
+            server = _server_for(cfg, alias)
+            res = ssh.run(server, f"systemctl disable {unit} 2>&1; echo DISABLED", timeout=30)
+            messages.append(f"DISABLED orphan unit {unit} on {alias} (was enabled, not running)")
+
+    # Kill leftover xray processes that are not children of an active agent, on every host.
+    for alias in _all_host_aliases(cfg, report):
+        server = _server_for(cfg, alias)
+        try:
+            probe = probe_server(cfg, ssh, server)
+        except Exception as exc:  # noqa: BLE001
+            messages.append(f"SKIP xray scan {alias}: {exc}")
             continue
-        server = dict(srv)
-        server["alias"] = alias
-        probe = probe_server(cfg, ssh, server)
-        report.probes[alias] = probe
+        report.host_probes[alias] = probe
         for o in rt.orphan_xray_procs(cfg, {alias: probe}, report.active_nodes):
             # Fresh probe, provable leftovers only; anything unmanaged is left alone.
             if o["kind"] != "leftover" or o["unit"] in active_units:
@@ -73,6 +139,115 @@ def fix_orphan_services(cfg: dict[str, Any], ssh: SSHManager, report: AuditRepor
                 messages.append(f"KILLED orphan xray pid={pid} on {alias} (unit={o['unit'] or '?'})")
             else:
                 messages.append(f"SKIP xray pid={pid} on {alias}: process changed since scan")
+    return messages
+
+
+def fix_panel_orphans(cfg: dict[str, Any], ssh: SSHManager, panel: PanelDB, report: AuditReport) -> list[str]:
+    """Delete orphan hosts and inbounds from the panel database (with a backup first).
+
+    Orphan = references an inbound tag that exists on no active node (typically left over
+    from a deleted node). Those are exactly the entries clients show as unavailable.
+    """
+    data = getattr(report, "orphans", None) or {}
+    hosts = list(data.get("orphan_hosts") or [])
+    inbounds = list(data.get("orphan_inbounds") or [])
+    if not hosts and not inbounds:
+        return ["ℹ️ هاست یا اینباند یتیمی در پنل نیست."]
+    if not data.get("complete", True) or not data.get("active_tags"):
+        return ["SKIP: کانفیگ نودهای فعال کامل خوانده نشد؛ برای جلوگیری از حذف اشتباه، پاک‌سازی پنل انجام نشد."]
+    ts = dt.datetime.utcnow().strftime("%Y%m%d-%H%M%S")
+    payload = json.dumps({"generated_at": ts, "orphan_hosts": hosts, "orphan_inbounds": inbounds},
+                         ensure_ascii=False, indent=2).encode("utf-8")
+    local = _backup_dir(cfg) / f"panel-orphans-{ts}.json"
+    local.write_bytes(payload)
+    messages = [f"BACKUP {local}"]
+    try:
+        remote = audit_settings(cfg)["backup_dir"].rstrip("/") + f"/panel-orphans-{ts}.json"
+        ssh.write_file(panel_server(cfg), remote, payload, mode="600")
+        messages.append(f"BACKUP remote {remote}")
+    except Exception:  # noqa: BLE001 - local backup is enough to proceed
+        pass
+    host_ids = [int(h["id"]) for h in hosts if int(h.get("id") or 0) > 0]
+    inb_ids = [int(i["id"]) for i in inbounds if int(i.get("id") or 0) > 0]
+    if host_ids:
+        try:
+            n = panel.delete_hosts(host_ids)
+            messages.append(f"DELETED {n} هاست یتیم از پنل (ids={host_ids})")
+        except Exception as exc:  # noqa: BLE001
+            messages.append(f"ERROR deleting orphan hosts: {exc}")
+    if inb_ids:
+        try:
+            n = panel.delete_inbounds(inb_ids)
+            messages.append(f"DELETED {n} اینباند یتیم از پنل (ids={inb_ids})")
+        except Exception as exc:  # noqa: BLE001
+            messages.append(f"ERROR deleting orphan inbounds: {exc}")
+    return messages
+
+
+def fix_orphan_routing(cfg: dict[str, Any], ssh: SSHManager, panel: PanelDB, report: AuditReport) -> list[str]:
+    """Remove routing references to missing inbounds/outbounds from active node configs."""
+    from . import ops
+    from . import orphans as orph
+
+    rules = (getattr(report, "orphans", None) or {}).get("orphan_rules") or []
+    node_ids = sorted({int(r["node_id"]) for r in rules})
+    if not node_ids:
+        return ["ℹ️ قانون روتینگ ناموجودی در کانفیگ نودها نیست."]
+    messages: list[str] = []
+    for nid in node_ids:
+        info = report.runtime.get(nid, {})
+        server = info.get("server")
+        xray_bin = info.get("xray_bin")
+        unit = info.get("unit")
+        if not server or not xray_bin:
+            messages.append(f"SKIP node {nid}: server/xray not found")
+            continue
+        try:
+            node_cfg = panel.node_config(nid)
+        except Exception as exc:  # noqa: BLE001
+            messages.append(f"ERROR node {nid}: {exc}")
+            continue
+        _, changes = orph.clean_rules(node_cfg)
+        if not changes:
+            continue
+        ok, out = xray.validate_config(ssh, server, xray_bin, node_cfg)
+        if not ok:
+            messages.append(f"ERROR node {nid}: config validation failed: {out[-300:]}")
+            continue
+        ts = dt.datetime.utcnow().strftime("%Y%m%d-%H%M%S")
+        payload = json.dumps(node_cfg, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        local = _backup_dir(cfg) / f"node{nid}-{ts}.json"
+        local.write_bytes(payload)
+        try:
+            remote = audit_settings(cfg)["backup_dir"].rstrip("/") + f"/node{nid}-{ts}.json"
+            ssh.write_file(server, remote, payload, mode="600")
+        except Exception:  # noqa: BLE001
+            pass
+        desired = panel.update_node_config(nid, node_cfg)
+        applied_ok, desired_now, applied_now = ops.wait_for_apply(panel, nid, desired, timeout=45)
+        if not applied_ok and unit:
+            ssh.run(server, f"systemctl restart {unit}", timeout=60)
+            applied_ok, desired_now, applied_now = ops.wait_for_apply(panel, nid, desired, timeout=45)
+        messages.append(
+            f"node {nid}: {len(changes)} تغییر روتینگ اعمال شد "
+            f"(applied={applied_ok} rev={applied_now}/{desired_now} backup={local.name})"
+        )
+        messages += [f"node {nid}: {c}" for c in changes]
+    return messages
+
+
+def fix_all_orphans(cfg: dict[str, Any], ssh: SSHManager, panel: PanelDB, report: AuditReport) -> list[str]:
+    """Full orphan cleanup: server processes/units, panel hosts/inbounds, dangling routing."""
+    messages: list[str] = []
+    for fn, args in (
+        (fix_orphan_services, (cfg, ssh, report)),
+        (fix_panel_orphans, (cfg, ssh, panel, report)),
+        (fix_orphan_routing, (cfg, ssh, panel, report)),
+    ):
+        try:
+            messages += fn(*args)
+        except Exception as exc:  # noqa: BLE001
+            messages.append(f"ERROR {fn.__name__}: {exc}")
     return messages
 
 

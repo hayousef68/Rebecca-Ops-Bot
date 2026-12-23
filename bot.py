@@ -173,11 +173,15 @@ def _home_kb() -> InlineKeyboardMarkup:
 
 
 _PLAN_CODES: dict[str, set[str]] = {
-    "orphans": {"orphan_agent", "orphan_xray", "duplicate_listener"},
+    "orphans": {
+        "orphan_agent", "orphan_xray", "orphan_unit", "duplicate_listener",
+        "orphan_host", "orphan_inbound", "orphan_routing",
+    },
     "stuck": {"stuck_operation", "node_revision_mismatch", "log_handler_not_found"},
     "dedupe": {"tunnel_duplicate_ports", "tunnel_bind_errors", "log_tunnel_bind"},
     "heal": {
-        "orphan_agent", "orphan_xray", "duplicate_listener",
+        "orphan_agent", "orphan_xray", "orphan_unit", "duplicate_listener",
+        "orphan_host", "orphan_inbound", "orphan_routing",
         "stuck_operation", "node_revision_mismatch", "log_handler_not_found",
         "tunnel_duplicate_ports", "tunnel_bind_errors", "log_tunnel_bind",
         "config_issue", "log_invalid_wireguard_key", "log_runtime_apply_failed", "log_config_repair",
@@ -223,6 +227,7 @@ def _plan_for(report: Any, kind: str) -> list[str]:
         add("🗂 بکاپ، اعتبارسنجی xray -test، ری استارت ایجنت در صورت نیاز و بررسی مجدد")
     if kind in ("orphans", "safe"):
         add("⛔️ فقط سرویس/پردازش‌های یتیم متوقف می‌شوند؛ نودهای فعال دستکاری نمی‌شوند")
+        add("🗑 هاست‌ها/اینباندهای یتیم از پنل حذف و روتینگ ناموجود از کانفیگ نودها پاک می‌شود (با بکاپ و اعتبارسنجی)")
     if not items:
         add("ℹ️ موردی برای تغییر پیدا نشد؛ فقط بررسی و بکاپ انجام می‌شود.")
     if len(items) > 14:
@@ -510,7 +515,7 @@ async def cmd_fix(update: Update, context: ContextTypes.DEFAULT_TYPE):
     kb = InlineKeyboardMarkup([
         [InlineKeyboardButton("🩹 رفع کامل خطاهای شناسایی‌شده (heal)", callback_data="heal:ask")],
         [InlineKeyboardButton("🔧 همه موارد ایمن", callback_data="fix:ask:safe")],
-        [InlineKeyboardButton("🧹 سرویس‌های یتیم / Xray اضافه", callback_data="fix:ask:orphans")],
+        [InlineKeyboardButton("🧹 پاک‌سازی نودها و Xray یتیم (سرور + پنل)", callback_data="fix:ask:orphans")],
         [InlineKeyboardButton("⏳ عملیات گیرکرده نودها", callback_data="fix:ask:stuck")],
         [InlineKeyboardButton("🔢 حذف پورت تکراری از کانفیگ تونل", callback_data="fix:ask:dedupe")],
         [InlineKeyboardButton("🏠 منوی اصلی", callback_data="menu:home")],
@@ -528,7 +533,9 @@ async def _run_fix(update: Update, context: ContextTypes.DEFAULT_TYPE, kind: str
     ssh, panel = _ctx(cfg)
     lines: list[str] = []
     if kind in ("safe", "orphans"):
-        lines += await asyncio.to_thread(fixer.fix_orphan_services, cfg, ssh, report)
+        if not getattr(report, "orphans", None):
+            report = await _run_report(context, check_runtime=False)
+        lines += await asyncio.to_thread(fixer.fix_all_orphans, cfg, ssh, panel, report)
     if kind in ("safe", "stuck"):
         lines += await asyncio.to_thread(fixer.fix_stuck_operations, cfg, ssh, panel, report)
     if kind in ("safe", "dedupe"):

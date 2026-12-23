@@ -9,6 +9,7 @@ from typing import Any
 from . import diagnose
 from . import errors as errs
 from . import health
+from . import orphans as orph
 from . import phpmyadmin as pma
 from . import runtime as rt
 from . import wireguard as wg
@@ -46,6 +47,7 @@ class AuditReport:
     phpmyadmin: dict[str, Any] = field(default_factory=dict)
     host_probes: dict[str, dict[str, Any]] = field(default_factory=dict)
     net: dict[int, dict[str, Any]] = field(default_factory=dict)
+    orphans: dict[str, Any] = field(default_factory=dict)
 
     def add(self, f: Finding) -> None:
         self.findings.append(f)
@@ -189,6 +191,7 @@ def run_audit(
         snap = panel.snapshot()
         nodes = snap["nodes"]
         snap_configs = snap["configs"]
+        snap_deleted_configs = snap.get("deleted_configs") or {}
         snap_ops = snap["ops"]
         snap_inbounds = snap["inbounds"]
         snap_hosts = snap["hosts"]
@@ -267,8 +270,25 @@ def run_audit(
     runtime_map = rt.node_runtime_map(cfg, probes, active_nodes)
     report.runtime = runtime_map
     active_units = {info.get("unit") for info in runtime_map.values() if info.get("unit")}
+    # host_probes includes the panel host too: an orphan there is just as real.
+    all_probes = host_probes
+    deleted_by_port: dict[int, dict[str, Any]] = {}
+    deleted_owner_by_port: dict[int, dict[str, Any]] = {}
+    for n in deleted_nodes:
+        if n.get("port"):
+            deleted_by_port[int(n["port"])] = n
+        dc = snap_deleted_configs.get(int(n["id"]))
+        if dc:
+            for p in orph.config_ports(dc):
+                deleted_owner_by_port.setdefault(p, n)
+
+    def _deleted_label(node: dict[str, Any] | None) -> str:
+        if not node:
+            return ""
+        return f" — متعلق به نود حذف‌شده #{node['id']} ({node.get('name') or '-'})"
+
     relevant = {"xray", "backpack", "rebecca-node"}
-    for alias, probe in probes.items():
+    for alias, probe in all_probes.items():
         ports_seen = sorted({int(l["port"]) for l in probe.get("listeners", [])})
         for port in ports_seen:
             owners = [o for o in _listener_owners(probe, port) if o.get("process") in relevant]
@@ -280,21 +300,37 @@ def run_audit(
             report.add(Finding("critical", "duplicate_listener", f"پورت {port} روی {alias} چند شنودکننده دارد",
                                desc, server=alias, fixable=any_orphan, fix_kind="orphans" if any_orphan else None))
 
-    orphans_agent = rt.orphan_agents(probes, active_nodes)
+    orphans_agent = rt.orphan_agents(all_probes, active_nodes)
+    orphan_agent_units: set[str] = set()
     for o in orphans_agent:
-        report.add(Finding("critical", "orphan_agent", f"سرویس/ایجنت یتیم روی {o['server_alias']}: {o['unit'] or '?'}",
-                           f"pid={o['pid']} ports={o['ports']} etime={o['etime']}", server=o["server_alias"],
-                           fixable=True, fix_kind="orphans"))
-    orphans_xray = rt.orphan_xray_procs(cfg, probes, active_nodes)
+        unit = o.get("unit") or ""
+        if unit:
+            orphan_agent_units.add(unit)
+        dnode = next((deleted_by_port[int(p)] for p in (o.get("ports") or []) if int(p) in deleted_by_port), None)
+        report.add(Finding("critical", "orphan_agent",
+                           f"سرویس/ایجنت یتیم روی {o['server_alias']}: {unit or '?'}{_deleted_label(dnode)}",
+                           f"pid={o['pid']} ports={o['ports']} etime={o['etime']} args={str(o.get('args') or '')[:120]}",
+                           server=o["server_alias"], target=str(o["pid"]), fixable=True, fix_kind="orphans"))
+    orphans_xray = rt.orphan_xray_procs(cfg, all_probes, active_nodes)
     for o in orphans_xray:
         # xray belonging to an orphan unit will be removed by stopping that unit; report separately for clarity.
         leftover = o["kind"] == "leftover"
+        dnode = next((deleted_owner_by_port[int(p)] for p in (o.get("ports") or []) if int(p) in deleted_owner_by_port), None)
         report.add(Finding("warn", "orphan_xray" if leftover else "xray_unverified",
-                           f"پردازش Xray یتیم روی {o['server_alias']}" if leftover
-                           else f"Xrayِ بدون والد روی {o['server_alias']} (مالکیت نامشخص؛ دستی بررسی کنید)",
+                           (f"پردازش Xray یتیم روی {o['server_alias']}{_deleted_label(dnode)}" if leftover
+                            else f"Xrayِ بدون والد روی {o['server_alias']} (مالکیت نامشخص؛ دستی بررسی کنید)"),
                            f"pid={o['pid']} ppid={o['ppid']} unit={o['unit'] or '?'} ports={o['ports']}",
                            server=o["server_alias"], target=str(o["pid"]), fixable=leftover,
                            fix_kind="orphans" if leftover else None))
+    for alias, probe in all_probes.items():
+        for unit in probe.get("node_units_enabled") or []:
+            unit = str(unit)
+            if unit in active_units or unit in orphan_agent_units or not unit.startswith("rebecca-node"):
+                continue
+            report.add(Finding("warn", "orphan_unit",
+                               f"سرویس یتیم {unit} روی {alias} هنوز enable است (فرایندی اجرا نیست)",
+                               f"unit={unit} state=enabled", server=alias, target=unit,
+                               fixable=True, fix_kind="orphans"))
 
     # ---- active nodes: config + runtime ---------------------------------
     node_configs: dict[int, dict[str, Any]] = {}
@@ -322,6 +358,9 @@ def run_audit(
             continue
         node_configs[nid] = node_cfg
         for issue in wg.config_link_issues(node_cfg):
+            # Dangling routing references are reported (with a real fix) by the orphan check below.
+            if issue.startswith("routing rule references missing"):
+                continue
             report.add(Finding("warn", "config_issue", f"نود {nid}: مشکل در کانفیگ Xray", issue, node_id=nid))
 
         if not check_runtime:
@@ -366,6 +405,42 @@ def run_audit(
                 if tag and tag not in live_out:
                     report.add(Finding("warn", "outbound_not_live", f"نود {nid}: اوتباند {tag} در runtime زنده نیست",
                                        f"protocol={ob.get('protocol')}", node_id=nid))
+
+    # ---- orphan nodes / xray / dangling config references ---------------
+    unreadable = [n["id"] for n in active_nodes if n["id"] not in node_configs]
+    orphan_complete = bool(active_nodes) and not unreadable
+    orphan_state = orph.analyze({**snap, "deleted_configs": snap_deleted_configs}, node_configs, complete=orphan_complete)
+    report.orphans = orphan_state.as_dict()
+    for ob in orphan_state.orphan_inbounds:
+        owner = ", ".join(f"#{o['id']} ({o['name'] or '-'})" for o in ob["deleted_nodes"])
+        title = f"اینباند یتیم «{ob['tag']}» در پنل"
+        title += f" — متعلق به نود حذف‌شده {owner}" if owner else " — روی هیچ نود فعالی سرو نمی‌شود"
+        detail = f"inbound_id={ob['id']} tag={ob['tag']} hosts={ob['hosts']} reason={ob['reason']}"
+        report.add(Finding("critical" if ob["hosts"] else "warn", "orphan_inbound", title, detail,
+                           target=str(ob["id"]), fixable=True, fix_kind="panel_orphans"))
+    for oh in orphan_state.orphan_hosts:
+        owner = ", ".join(f"#{o['id']} ({o['name'] or '-'})" for o in oh["deleted_nodes"])
+        title = f"هاست یتیم #{oh['id']}" + (f" ({oh['remark']})" if oh["remark"] else "") + \
+            f" به اینباند ناموجود «{oh['inbound_tag']}» وصل است"
+        if owner:
+            title += f" — متعلق به نود حذف‌شده {owner}"
+        detail = (f"address={oh['address']}:{oh['port']} tag={oh['inbound_tag']} reason={oh['reason']}"
+                  + (f" deleted_node={owner}" if owner else ""))
+        report.add(Finding("critical", "orphan_host", title, detail, target=str(oh["id"]),
+                           fixable=True, fix_kind="panel_orphans"))
+    for orl in orphan_state.orphan_rules:
+        nid = int(orl["node_id"])
+        missing = []
+        if orl["missing_inbounds"]:
+            missing.append("اینباند " + "، ".join(f"«{t}»" for t in orl["missing_inbounds"]))
+        if orl["missing_outbound"]:
+            missing.append(f"اوتباند «{orl['missing_outbound']}»")
+        detail = (f"rule#{orl['index']} inboundTag={orl['inbound_tags']} outboundTag={orl['outbound_tag']} "
+                  f"missing_in={orl['missing_inbounds']} missing_out={orl['missing_outbound'] or '-'}")
+        report.add(Finding("warn", "orphan_routing",
+                           f"نود {nid}: قانون روتینگ به {' و '.join(missing)} ناموجود وصل است",
+                           detail, node_id=nid, target=f"rule-{orl['index']}", fixable=True,
+                           fix_kind="routing_orphans"))
 
     # ---- tunnels ---------------------------------------------------------
     ignored = settings["ignored_forward_ports"]
@@ -492,30 +567,13 @@ def run_audit(
             report.add(Finding("warn", "failed_operation", f"عملیات ناموفق روی نود {op['node_id']} (id={op['id']})",
                                f"type={op['operation_type']} err={op['last_error'][:140]}", node_id=op["node_id"]))
 
-    inbounds = snap_inbounds
-    hosts = snap_hosts
-    panel_tags = {i["tag"] for i in inbounds}
-    all_cfg_tags: set[str] = set()
-    for n in active_nodes:
-        c = node_configs.get(n["id"])
-        if not c:
-            continue
-        all_cfg_tags |= {str(i.get("tag", "")) for i in c.get("inbounds", []) or [] if i.get("tag")}
-    missing_tags = sorted(panel_tags - all_cfg_tags)
-    if missing_tags:
-        preview = ", ".join(missing_tags[:12]) + (" ..." if len(missing_tags) > 12 else "")
-        report.add(Finding("warn", "panel_inbound_missing",
-                           f"{len(missing_tags)} اینباند در جدول پنل هست ولی در کانفیگ هیچ نود فعالی نیست",
-                           preview))
+    panel_tags = {i["tag"] for i in snap_inbounds}
+    all_cfg_tags = set(orphan_state.active_tags)
     extra_tags = sorted(all_cfg_tags - panel_tags - {"API_INBOUND"})
     if extra_tags:
         report.add(Finding("info", "config_inbound_extra",
                            f"{len(extra_tags)} اینباند در کانفیگ نود هست ولی در جدول inbounds پنل نیست",
                            ", ".join(extra_tags[:12])))
-    for h in hosts:
-        if h["inbound_tag"] not in panel_tags:
-            report.add(Finding("warn", "orphan_host", f"هاست {h['id']} به اینباند ناموجود {h['inbound_tag']} وصل است",
-                               f"address={h['address']}"))
 
     actions = snap_actions
     for act in actions:

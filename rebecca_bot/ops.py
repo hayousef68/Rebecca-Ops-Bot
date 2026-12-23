@@ -163,7 +163,7 @@ def apply_wireguard_outbound(
 def fix_safe(cfg: dict[str, Any], ssh: SSHManager, panel: PanelDB, report: AuditReport) -> list[str]:
     messages: list[str] = []
     try:
-        messages += fixer.fix_orphan_services(cfg, ssh, report)
+        messages += fixer.fix_all_orphans(cfg, ssh, panel, report)
     except Exception as exc:  # noqa: BLE001
         messages.append(f"ERROR orphan fix: {exc}")
     try:
