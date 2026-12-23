@@ -18,11 +18,19 @@ SECTIONS: list[tuple[str, tuple[str, ...]]] = [
     ("سلامت سیستم (دیسک، رم، CPU، ساعت)", ("health_disk", "health_inode", "health_memory", "health_load", "health_conntrack", "health_time")),
     ("سرویس‌ها و کانتینرها", ("health_service", "health_docker")),
     ("گواهی TLS و phpMyAdmin", ("health_cert", "phpmyadmin_")),
-    ("نودها و Xray", ("node_", "xray_", "inbound_", "outbound_", "config_", "orphan_", "duplicate_", "stuck_", "failed_")),
+    ("نودها و Xray", ("node_", "xray_", "inbound_", "outbound_", "config_", "orphan_", "duplicate_")),
+    ("کانفیگ Xray (طبق کد پنل)", ("cfg_", "host_unknown_inbound", "host_invalid", "service_", "config_inbound_extra")),
     ("یتیم‌ها و کانفیگ‌های اشتباه", ("ghost_", "panel_inbound_missing")),
+    ("پنل: دیتابیس، عملیات و اعلان‌ها", ("db_", "panel_", "outbound_sub_", "webhook_", "node_transport_", "stuck_", "failed_", "deleted_node_operation")),
     ("تانل‌ها", ("tunnel_", "foreign_port")),
     ("لاگ‌ها", ("log_",)),
 ]
+# Codes produced by panel_checks (derived from the panel's own diagnostics code).
+PANEL_DIAG_PREFIXES = (
+    "cfg_", "db_", "panel_", "outbound_sub_", "webhook_", "node_transport_",
+    "service_", "host_unknown_inbound", "host_invalid", "deleted_node_operation",
+    "stuck_operation", "failed_operation",
+)
 # Still meaningful when the panel database cannot be read.
 _WITHOUT_PANEL = 4  # sections from this index on need the panel database
 
@@ -63,7 +71,7 @@ def _plan(cfg: dict[str, Any], f: Any) -> tuple[str, str, str] | None:
         )
     if code in ("node_not_connected", "node_xray_not_running") and f.node_id:
         return "node", f"ری‌استارت ایجنت نود {f.node_id}", ""
-    if code in ("stuck_operation", "node_revision_mismatch"):
+    if code in ("stuck_operation", "node_revision_mismatch", "deleted_node_operation"):
         return "stuck", "رفع عملیات گیرکرده همه نودها (و ری‌استارت ایجنت در صورت نیاز)", ""
     if code == "ghost_host" and f.target.isdigit():
         return "ghost_host", f"حذف هاست یتیم {f.target} (با بکاپ در دیتابیس)", ""
@@ -208,7 +216,41 @@ def measurements(report: Any) -> list[str]:
         net = report.net.get(n["id"])
         link = "—" if not net else (f"پورت باز {net['ms']}ms" if net.get("open") else "پورت بسته")
         out.append(f"نود {n['id']} ({n['name']}): {n['status']}، Xray {n['xray_status']}، {link}")
+    pd = getattr(report, "panel_diag", None) or {}
+    if pd:
+        out.append(f"بررسی کد پنل: {pd.get('config_targets', 0)} کانفیگ Xray بررسی شد · {pd.get('findings', 0)} یافته")
     return out
+
+
+def panel_diag_issues(result: dict[str, Any]) -> list[dict[str, Any]]:
+    return [i for i in result["issues"] if str(i["code"]).startswith(PANEL_DIAG_PREFIXES)]
+
+
+def format_panel_diag(result: dict[str, Any]) -> str:
+    """Short view of the checks that mirror the Rebecca panel source code."""
+    from .formatting import esc
+
+    issues = panel_diag_issues(result)
+    rep = result["report"]
+    pd = getattr(rep, "panel_diag", None) or {}
+    schema = pd.get("schema") or {}
+    lines = ["🩺 <b>عیب‌یابی طبق کد پنل Rebecca</b>", ""]
+    if schema:
+        missing = (schema.get("missing_required") or []) + (schema.get("missing_core") or [])
+        lines.append(f"دیتابیس: {len(schema.get('tables') or [])} جدول شناسایی شد" + (f" · جدول جامانده: {esc(', '.join(missing))}" if missing else " · جداول ضروری کامل"))
+    lines.append(f"کانفیگ‌های Xray بررسی‌شده: {pd.get('config_targets', 0)} (master + کانفیگ‌های اختصاصی نودها)")
+    lines.append(f"نودهای فعال: {len(rep.active_nodes)} · هاست‌ها: {(rep.ghost_stats or {}).get('hosts', 0)}")
+    if not issues:
+        lines.append("\n✅ طبق قواعد خود پنل ایرادی پیدا نشد.")
+        return "\n".join(lines)
+    for num, i in enumerate(issues, 1):
+        lines.append(f"\n<b>{num}.</b> {'🔴' if i['severity'] == 'critical' else '🟡'} <b>{esc(i['title'])}</b>")
+        if i["detail"]:
+            lines.append(f"<code>{esc(i['detail'])}</code>")
+        if i["hint"]:
+            lines.append(f"💡 {esc(i['hint'])}")
+        lines.append(f"🔧 {esc(i['fix'])}" if i["fix"] else "✋ نیاز به بررسی دستی")
+    return "\n".join(lines)
 
 
 ORPHAN_CODES = ("orphan_agent", "orphan_xray", "xray_unverified", "ghost_", "orphan_host", "panel_inbound_missing", "node_server_unknown")

@@ -29,11 +29,22 @@ def is_backpack_proc(proc: dict[str, Any]) -> bool:
 
 
 def find_agent_for_node(probe: dict[str, Any], node: dict[str, Any]) -> dict[str, Any] | None:
-    """Match a panel node to its rebecca-node process by the agent listen port."""
+    """Match a panel node to its rebecca-node process.
+
+    Primary match is the agent listen port (nodes.port). Reverse-transport nodes
+    (docs/node-control-transport.md) may not listen on that port at all; the panel's
+    installer names their unit ``rebecca-node-<id>``, so fall back to that.
+    """
     port = int(node.get("port") or 0)
     for proc in probe.get("interesting_procs", []):
         if is_agent_proc(proc) and port and port in proc.get("ports", []):
             return proc
+    node_id = node.get("id")
+    if node_id is not None:
+        unit = f"rebecca-node-{int(node_id)}"
+        for proc in probe.get("interesting_procs", []):
+            if is_agent_proc(proc) and (proc.get("unit") or "") == unit:
+                return proc
     return None
 
 
@@ -106,12 +117,25 @@ def node_runtime_map(cfg: dict[str, Any], probes: dict[str, dict[str, Any]], nod
 
 
 def orphan_agents(probes: dict[str, dict[str, Any]], active_nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Running rebecca-node processes whose agent port is not owned by an active node."""
+    """Running rebecca-node processes that belong to no active panel node.
+
+    A reverse-transport node may not listen on its port at all, so a process matched to
+    an active node (by port or by its rebecca-node-<id> unit) is never an orphan.
+    """
     active_ports = {int(n.get("port") or 0) for n in active_nodes if n.get("status") != "deleted"}
     out: list[dict[str, Any]] = []
     for alias, probe in probes.items():
+        active_pids: set[int] = set()
+        for n in active_nodes:
+            if n.get("status") == "deleted":
+                continue
+            matched = find_agent_for_node(probe, n)
+            if matched:
+                active_pids.add(int(matched.get("pid") or 0))
         for proc in probe.get("interesting_procs", []):
             if not is_agent_proc(proc):
+                continue
+            if int(proc.get("pid") or 0) in active_pids:
                 continue
             ports = set(int(p) for p in proc.get("ports", []))
             if ports & active_ports:

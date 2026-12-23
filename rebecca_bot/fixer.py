@@ -91,10 +91,10 @@ def fix_stuck_operations(
     except Exception as exc:  # noqa: BLE001
         return [f"ERROR reading stuck operations: {exc}"]
     for op in stuck:
-        # Be conservative: only drop operations that already failed/retried or are
+        # Be conservative: only drop operations that already failed/retried/ran, or are
         # the known sync_config blocker. A plain queued user op is left for the
         # agent to process after restart.
-        if op["attempts"] > 0 or op["last_error"] or op["operation_type"] == "sync_config":
+        if op["status"] == "running" or op["attempts"] > 0 or op["last_error"] or op["operation_type"] == "sync_config":
             panel.mark_operation_done(op["id"])
             messages.append(f"MARKED DONE operation id={op['id']} node={op['node_id']} type={op['operation_type']}")
         else:
@@ -107,6 +107,8 @@ def fix_stuck_operations(
         n = nodes.get(nid)
         if not n or n["desired_revision"] == n["applied_revision"]:
             continue
+        if n.get("status") in ("disabled", "limited"):
+            continue  # intentionally inactive in the panel; do not wake it up
         info = report.runtime.get(nid, {})
         server = info.get("server")
         unit = info.get("unit")

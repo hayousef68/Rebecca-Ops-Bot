@@ -19,7 +19,7 @@ from telegram.ext import (
     filters,
 )
 
-from rebecca_bot import fullcheck_ui, history, monitor
+from rebecca_bot import fullcheck, fullcheck_ui, history, monitor
 from rebecca_bot import runtime as rt
 from rebecca_bot import ai_agent, fixer, formatting, heal, ops, phpmyadmin, settings_ui, wireguard
 from rebecca_bot.config import ai_settings, audit_settings, is_ai_configured, is_panel_configured, load_config
@@ -177,11 +177,11 @@ def _home_kb() -> InlineKeyboardMarkup:
 
 _PLAN_CODES: dict[str, set[str]] = {
     "orphans": {"orphan_agent", "orphan_xray", "duplicate_listener"},
-    "stuck": {"stuck_operation", "node_revision_mismatch", "log_handler_not_found"},
+    "stuck": {"stuck_operation", "node_revision_mismatch", "log_handler_not_found", "deleted_node_operation"},
     "dedupe": {"tunnel_duplicate_ports", "tunnel_bind_errors", "log_tunnel_bind"},
     "heal": {
         "orphan_agent", "orphan_xray", "duplicate_listener",
-        "stuck_operation", "node_revision_mismatch", "log_handler_not_found",
+        "stuck_operation", "node_revision_mismatch", "log_handler_not_found", "deleted_node_operation",
         "tunnel_duplicate_ports", "tunnel_bind_errors", "log_tunnel_bind",
         "config_issue", "log_invalid_wireguard_key", "log_runtime_apply_failed", "log_config_repair",
         "node_not_connected", "node_xray_not_running",
@@ -371,6 +371,23 @@ async def cmd_orphans(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     cfg = context.application.bot_data["cfg"]
     await fullcheck_ui.scan(update.effective_message, context, cfg, *_ctx(cfg), orphans=True)
+
+
+@restricted
+async def cmd_paneldiag(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Diagnostics that mirror the Rebecca panel's own source-code checks."""
+    if not await _ensure_panel_ready(update, context):
+        return
+    msg = await update.effective_message.reply_text("⏳ در حال بررسی طبق کد پنل Rebecca (کانفیگ Xray، دیتابیس، عملیات، اعلان‌ها)...")
+    cfg = context.application.bot_data["cfg"]
+    result = await asyncio.to_thread(fullcheck.run, cfg, *_ctx(cfg))
+    text = fullcheck.format_panel_diag(result)
+    parts = formatting.split_text(text)
+    await msg.edit_text(parts[0], parse_mode=ParseMode.HTML)
+    for chunk in parts[1:]:
+        await update.effective_message.reply_text(chunk, parse_mode=ParseMode.HTML)
+    await update.effective_message.reply_text(
+        "برای دیدن همهٔ بررسی‌ها و رفع موارد قابل رفع از /check استفاده کنید.", reply_markup=_home_kb())
 
 
 @restricted
@@ -1132,6 +1149,7 @@ async def _post_init(app: Application) -> None:
             BotCommand("settings", "تنظیمات پنل، سرورها و رمزها"),
             BotCommand("check", "بررسی صفر تا صد و رفع ایراد"),
             BotCommand("orphans", "یتیم‌ها: نود، Xray، سرویس و هاست‌های اشتباه"),
+            BotCommand("paneldiag", "عیب‌یابی طبق کد پنل: کانفیگ Xray، دیتابیس، عملیات و اعلان‌ها"),
             BotCommand("history", "تاریخچهٔ ایرادها و مدت هرکدام"),
             BotCommand("audit", "بررسی کامل پنل، نودها، تانل و Xray"),
             BotCommand("status", "خلاصه سریع وضعیت"),
@@ -1170,6 +1188,7 @@ def main() -> None:
     app.add_handler(CommandHandler("check", cmd_check))
     app.add_handler(CommandHandler("history", cmd_history))
     app.add_handler(CommandHandler("orphans", cmd_orphans))
+    app.add_handler(CommandHandler("paneldiag", cmd_paneldiag))
     app.add_handler(CommandHandler("ignored", cmd_ignored))
     app.add_handler(CommandHandler("heal", cmd_heal))
     app.add_handler(CommandHandler("nodes", cmd_nodes))

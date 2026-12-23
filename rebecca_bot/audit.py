@@ -6,7 +6,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
-from . import diagnose, ghosts
+from . import diagnose, ghosts, panel_checks
 from . import errors as errs
 from . import health
 from . import phpmyadmin as pma
@@ -47,6 +47,7 @@ class AuditReport:
     host_probes: dict[str, dict[str, Any]] = field(default_factory=dict)
     net: dict[int, dict[str, Any]] = field(default_factory=dict)
     ghost_stats: dict[str, Any] = field(default_factory=dict)
+    panel_diag: dict[str, Any] = field(default_factory=dict)
 
     def add(self, f: Finding) -> None:
         self.findings.append(f)
@@ -195,6 +196,7 @@ def run_audit(
         snap_hosts = snap["hosts"]
         snap_actions = snap["actions"]
         snap_settings = snap.get("settings") or {}
+        snap_transports = {int(t["node_id"]): t for t in (snap.get("transports") or []) if t.get("node_id")}
     except Exception as exc:  # noqa: BLE001
         report.add(Finding("critical", "panel_unreachable", "پنل در دسترس نیست", str(exc), server="panel"))
         # The database being down is when host checks matter most.
@@ -227,14 +229,21 @@ def run_audit(
         report.add(Finding("warn", "phpmyadmin_probe_failed", "بررسی phpMyAdmin ناموفق بود", str(exc), server="panel"))
 
     # ---- panel-level node state -----------------------------------------
+    # disabled/limited nodes are intentionally inactive in the panel (see nodecontroller
+    # queries: status NOT IN ('disabled','limited','deleted')); they must not page as down.
     for n in active_nodes:
         nid = n["id"]
+        if n["status"] in ("disabled", "limited"):
+            continue
         if n["status"] != "connected":
             report.add(Finding("critical", "node_not_connected", f"نود {nid} ({n['name']}) وصل نیست",
                                f"status={n['status']} agent={n['agent_status']} message={n['message']}", node_id=nid))
         if n["xray_status"] != "running":
             report.add(Finding("critical", "node_xray_not_running", f"Xray نود {nid} در حال اجرا نیست",
                                f"xray_status={n['xray_status']}", node_id=nid))
+        if n["agent_status"] == "degraded" and (n.get("message") or "").strip():
+            report.add(Finding("warn", "node_agent_degraded", f"نود {nid}: ایجنت در وضعیت degraded است",
+                               f"message={n['message']}", node_id=nid))
         if n["desired_revision"] != n["applied_revision"]:
             report.add(Finding("warn", "node_revision_mismatch", f"نود {nid}: نسخه کانفیگ اعمال نشده",
                                f"desired={n['desired_revision']} applied={n['applied_revision']} message={n['message']}",
@@ -247,8 +256,15 @@ def run_audit(
                 report.add(Finding("warn", "node_stale_heartbeat", f"نود {nid}: آخرین ارتباط قدیمی است",
                                    f"last_seen_at={n['last_seen_at']} (~{int(age)}s ago)", node_id=nid))
 
+    # Reverse-transport nodes are dialed by the node, not by the panel: a closed port on
+    # the node is by design (docs/node-control-transport.md) and must not be reported.
+    probe_nodes = [
+        n for n in active_nodes
+        if n["status"] not in ("disabled", "limited")
+        and (snap_transports.get(int(n["id"]), {}).get("active_direction") or "") != "reverse"
+    ]
     diagnose.active_checks(
-        cfg, ssh, report, active_nodes, down,
+        cfg, ssh, report, probe_nodes, down,
         lambda sev, code, title, detail, nid: report.add(Finding(sev, code, title, detail, node_id=nid)),
     )
 
@@ -301,8 +317,9 @@ def run_audit(
     node_configs: dict[int, dict[str, Any]] = {}
     for n in active_nodes:
         nid = n["id"]
+        inactive = n["status"] in ("disabled", "limited")
         info = runtime_map.get(nid, {})
-        if info.get("server_alias") in down:
+        if inactive or info.get("server_alias") in down:
             pass
         elif not info.get("server"):
             report.add(Finding("critical", "node_server_unknown", f"نود {nid}: سرور متناظر در کانفیگ ربات پیدا نشد",
@@ -316,16 +333,20 @@ def run_audit(
                                    info.get("error") or "", server=info["server_alias"], node_id=nid))
         try:
             if nid not in snap_configs:
-                raise PanelError(f"node {nid} has no xray_config in snapshot")
+                mode = (n.get("xray_config_mode") or "default").lower()
+                raise PanelError(f"node {nid} ({mode} mode) has no effective xray config (master config empty?)")
             node_cfg = copy.deepcopy(snap_configs[nid])
         except Exception as exc:  # noqa: BLE001
             report.add(Finding("critical", "node_config_invalid", f"نود {nid}: کانفیگ Xray خوانده نشد", str(exc), node_id=nid))
             continue
         node_configs[nid] = node_cfg
         for issue in wg.config_link_issues(node_cfg):
+            # Routing references are checked (with the panel's exact rules) by panel_checks.
+            if issue.startswith("routing rule references missing"):
+                continue
             report.add(Finding("warn", "config_issue", f"نود {nid}: مشکل در کانفیگ Xray", issue, node_id=nid))
 
-        if not check_runtime:
+        if not check_runtime or inactive:
             continue
         server = info.get("server")
         xray_bin = info.get("xray_bin")
@@ -478,7 +499,7 @@ def run_audit(
     cutoff = dt.datetime.utcnow() - dt.timedelta(minutes=settings["stuck_op_minutes"])
     stuck = []
     for op in all_ops:
-        if op["node_id"] not in active_ids or op["status"] not in ("pending", "retrying"):
+        if op["node_id"] not in active_ids or op["status"] not in ("pending", "retrying", "running"):
             continue
         t = _parse_dt(op.get("updated_at") or op.get("created_at"))
         if t is not None and t <= cutoff:
@@ -530,10 +551,29 @@ def run_audit(
                            f"enabled={u['enabled']} path={u['path']}"
                            + (" — بعد از ری‌بوت دوباره بالا می‌آید" if u["enabled"] == "enabled" else ""),
                            server=u["server_alias"], target=u["unit"] + "|" + u["path"], fixable=True, fix_kind="ghost_units"))
-    for h in hosts:
-        if h["id"] not in dead_ids and h["inbound_tag"] not in panel_tags:
-            report.add(Finding("warn", "orphan_host", f"هاست {h['id']} به اینباند ناموجود {h['inbound_tag']} وصل است",
-                               f"address={h['address']}"))
+    # Unknown host tags are reported by panel_checks (host_unknown_inbound / ghost_host).
+
+    # ---- checks derived from the panel's own source code ------------------
+    try:
+        extra = panel_checks.panel_findings(
+            cfg, ssh, snap, node_configs, active_nodes, ghost_ids=dead_ids,
+            configs_complete=complete, stuck_minutes=settings["stuck_op_minutes"],
+        )
+    except Exception as exc:  # noqa: BLE001 - a bug in one check must not hide the rest
+        extra = []
+        report.add(Finding("warn", "panel_check_failed", "بررسی‌های مبتنی بر کد پنل ناموفق بود", str(exc)))
+    for item in extra:
+        report.add(Finding(
+            item["severity"], item["code"], item["title"], item["detail"],
+            server=item.get("server"), node_id=item.get("node_id"),
+            fixable=bool(item.get("fixable")), fix_kind=item.get("fix_kind"),
+            target=str(item.get("target") or ""),
+        ))
+    report.panel_diag = {
+        "findings": len(extra),
+        "config_targets": len(panel_checks.config_targets(snap, node_configs)),
+        "schema": snap.get("schema") or {},
+    }
 
     actions = snap_actions
     for act in actions:
@@ -546,7 +586,9 @@ def run_audit(
 
     # ---- log-based error scan (panel, node agents, xray, tunnels) --------
     try:
-        events = errs.scan_errors(host_probes, panel, ops=all_ops)
+        # Operations of deleted nodes ("node deleted") are normal cleanup, not panel errors.
+        ops_for_logs = [op for op in all_ops if op.get("node_id") is None or op.get("node_id") in active_ids]
+        events = errs.scan_errors(host_probes, panel, ops=ops_for_logs)
     except Exception as exc:  # noqa: BLE001
         events = []
         report.add(Finding("warn", "log_scan_failed", "اسکن خطاهای لاگ ناموفق بود", str(exc)))

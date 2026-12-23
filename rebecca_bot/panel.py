@@ -8,9 +8,23 @@ from typing import Any
 from .config import panel_server
 from .ssh import SSHManager
 
+# Tables the current Rebecca panel (Go) requires for a healthy install (see system.Diagnostics).
+REQUIRED_TABLES = ("users", "nodes", "settings", "xray_config")
+# Tables the bot needs for its own checks; missing ones are reported as warnings.
+CORE_TABLES = ("inbounds", "hosts", "node_operations")
+
 
 class PanelError(RuntimeError):
     pass
+
+
+def _decode_b64_json(value: Any) -> dict[str, Any] | None:
+    if not value:
+        return None
+    try:
+        return json.loads(base64.b64decode("".join(str(value).split())).decode("utf-8"))
+    except Exception:  # noqa: BLE001
+        return None
 
 
 class PanelDB:
@@ -19,6 +33,11 @@ class PanelDB:
     Using SSH+mysql avoids exposing the database port and avoids adding a MySQL
     driver dependency. Every query is sent base64-encoded to prevent shell/SQL
     quoting mistakes.
+
+    The snapshot is schema-aware: it reads information_schema first and only
+    selects columns/tables that exist, so an older or newer panel build (or a
+    partially restored database) never turns the whole check into
+    "panel_unreachable".
     """
 
     def __init__(self, cfg: dict[str, Any], ssh: SSHManager):
@@ -28,6 +47,7 @@ class PanelDB:
         self.mysql_bin = cfg["panel"].get("mysql_bin", "mysql")
         self.database = cfg["panel"].get("database", "rebecca")
         self._cfg_cache: dict[int, dict[str, Any]] = {}
+        self._schema: dict[str, set[str]] | None = None
 
     def _run_sql(self, sql: str) -> str:
         b64 = base64.b64encode(sql.encode("utf-8")).decode("ascii")
@@ -57,8 +77,368 @@ class PanelDB:
     def ping(self) -> bool:
         return self.scalar("SELECT 1") == "1"
 
-    def snapshot(self) -> dict[str, Any]:
-        """Fetch all audit data in one mysql invocation to minimize round-trips."""
+    def schema(self) -> dict[str, set[str]]:
+        """table -> columns for the panel database (cached)."""
+        if self._schema is not None:
+            return self._schema
+        rows = self.query(
+            "SELECT TABLE_NAME, COLUMN_NAME FROM information_schema.columns "
+            "WHERE TABLE_SCHEMA = DATABASE()"
+        )
+        cols: dict[str, set[str]] = {}
+        for r in rows:
+            if len(r) >= 2 and r[0] and r[1]:
+                cols.setdefault(str(r[0]), set()).add(str(r[1]))
+        self._schema = cols
+        return cols
+
+    # ---- snapshot ---------------------------------------------------------
+    @staticmethod
+    def _expr(cols: set[str], name: str, fallback: str, table: str | None = None) -> str:
+        if name in cols:
+            return f"{table}.{name}" if table else name
+        return f"{fallback} AS {name}"
+
+    def _snapshot_sql(self, schema: dict[str, set[str]]) -> str:
+        parts: list[str] = ["SELECT '===NODES===';"]
+
+        ncols = schema.get("nodes", set())
+        node_fields = [
+            self._expr(ncols, "id", "0"),
+            self._expr(ncols, "name", "''"),
+            self._expr(ncols, "address", "''"),
+            self._expr(ncols, "port", "0"),
+            self._expr(ncols, "api_port", "0"),
+            self._expr(ncols, "status", "''"),
+            self._expr(ncols, "xray_status", "'unknown'"),
+            self._expr(ncols, "agent_status", "'unknown'"),
+            self._expr(ncols, "xray_config_mode", "'default'"),
+            self._expr(ncols, "desired_revision", "0"),
+            self._expr(ncols, "applied_revision", "0"),
+            "LEFT(COALESCE(message,''),180) AS message" if "message" in ncols else "'' AS message",
+            self._expr(ncols, "last_seen_at", "NULL"),
+            self._expr(ncols, "xray_version", "''"),
+        ]
+        parts.append(f"SELECT {','.join(node_fields)} FROM nodes ORDER BY id;")
+
+        # Custom node configs only; default-mode nodes inherit the master config below.
+        parts.append("SELECT '===CFGS===';")
+        if "xray_config" in ncols and "xray_config_mode" in ncols:
+            parts.append(
+                "SELECT id, REPLACE(REPLACE(TO_BASE64(xray_config),CHAR(10),''),CHAR(13),'') FROM nodes "
+                "WHERE LOWER(COALESCE(status,'')) != 'deleted' AND LOWER(COALESCE(xray_config_mode,'default')) = 'custom' "
+                "AND xray_config IS NOT NULL;"
+            )
+        elif "xray_config" in ncols:
+            parts.append(
+                "SELECT id, REPLACE(REPLACE(TO_BASE64(xray_config),CHAR(10),''),CHAR(13),'') FROM nodes "
+                "WHERE LOWER(COALESCE(status,'')) != 'deleted' AND xray_config IS NOT NULL;"
+            )
+
+        parts.append("SELECT '===MASTER_CFG===';")
+        if "xray_config" in schema and "data" in schema["xray_config"]:
+            parts.append("SELECT REPLACE(REPLACE(TO_BASE64(data),CHAR(10),''),CHAR(13),'') FROM xray_config WHERE id=1 LIMIT 1;")
+
+        parts.append("SELECT '===OPS===';")
+        if "node_operations" in schema:
+            ocols = schema["node_operations"]
+            parts.append(
+                "SELECT id,operation_type,node_id,status,attempts,"
+                "LEFT(REPLACE(REPLACE(COALESCE(last_error,''),CHAR(10),' '),CHAR(13),' '),240),"
+                "created_at,updated_at FROM node_operations ORDER BY id DESC LIMIT 200;"
+            )
+
+        parts.append("SELECT '===INBOUNDS===';")
+        if "inbounds" in schema:
+            icols = schema["inbounds"]
+            parts.append(
+                "SELECT id,tag,"
+                + self._expr(icols, "uplink", "0")
+                + ","
+                + self._expr(icols, "downlink", "0")
+                + ","
+                + self._expr(icols, "usage_coefficient", "1.0")
+                + " FROM inbounds ORDER BY id;"
+            )
+
+        parts.append("SELECT '===HOSTS===';")
+        if "hosts" in schema:
+            hcols = schema["hosts"]
+            parts.append(
+                "SELECT id,"
+                + self._expr(hcols, "remark", "''")
+                + ","
+                + self._expr(hcols, "address", "''")
+                + ",port,"
+                + self._expr(hcols, "inbound_tag", "''")
+                + ","
+                + self._expr(hcols, "is_disabled", "0")
+                + ","
+                + self._expr(hcols, "security", "'inbound_default'")
+                + ","
+                + self._expr(hcols, "alpn", "'none'")
+                + " FROM hosts ORDER BY id;"
+            )
+
+        parts.append("SELECT '===SERVICES===';")
+        if "services" in schema:
+            scols = schema["services"]
+            parts.append(
+                "SELECT id,"
+                + self._expr(scols, "name", "''")
+                + ","
+                + self._expr(scols, "used_traffic", "0")
+                + " FROM services ORDER BY id;"
+            )
+
+        parts.append("SELECT '===SERVICE_HOSTS===';")
+        if "service_hosts" in schema:
+            parts.append("SELECT service_id,host_id,sort FROM service_hosts ORDER BY service_id,sort;")
+
+        parts.append("SELECT '===ACTIONS===';")
+        if "recent_actions" in schema:
+            rcols = schema["recent_actions"]
+            parts.append(
+                "SELECT id,action_type,resource_type,resource_key,LEFT(COALESCE(summary,''),160),"
+                "actor_username,created_at FROM recent_actions "
+                "WHERE created_at >= NOW() - INTERVAL 24 HOUR ORDER BY id DESC LIMIT 60;"
+            )
+
+        parts.append("SELECT '===SETTINGS===';")
+        if "settings" in schema:
+            tcols = schema["settings"]
+            parts.append(
+                "SELECT "
+                + self._expr(tcols, "phpmyadmin_enabled", "0")
+                + ","
+                + self._expr(tcols, "phpmyadmin_port", "8080")
+                + ","
+                + self._expr(tcols, "phpmyadmin_path", "'/phpmyadmin/'")
+                + ","
+                + self._expr(tcols, "phpmyadmin_public_url", "''")
+                + ","
+                + self._expr(tcols, "phpmyadmin_login_mode", "'rebecca'")
+                + " FROM settings LIMIT 1;"
+            )
+
+        parts.append("SELECT '===OUTBOUND_SUBS===';")
+        if "outbound_subscriptions" in schema:
+            bcols = schema["outbound_subscriptions"]
+            parts.append(
+                "SELECT id,"
+                + self._expr(bcols, "remark", "''")
+                + ","
+                + self._expr(bcols, "enabled", "1")
+                + ",LEFT(COALESCE(last_error,''),240),"
+                + self._expr(bcols, "last_updated", "0")
+                + ",LEFT(COALESCE(last_fetched_outbounds,''),200000)"
+                + " FROM outbound_subscriptions ORDER BY id;"
+            )
+
+        parts.append("SELECT '===TELEGRAM===';")
+        if "telegram_settings" in schema:
+            gcols = schema["telegram_settings"]
+            parts.append(
+                "SELECT "
+                + self._expr(gcols, "use_telegram", "0")
+                + ",CASE WHEN TRIM(COALESCE(api_token,''))='' THEN 0 ELSE 1 END,"
+                + self._expr(gcols, "backup_enabled", "0")
+                + ","
+                + self._expr(gcols, "backup_chat_id", "0")
+                + ","
+                + self._expr(gcols, "logs_chat_id", "0")
+                + ","
+                + self._expr(gcols, "admin_chat_ids", "'[]'")
+                + ",LEFT(COALESCE(last_error,''),240),LEFT(COALESCE(backup_last_error,''),240)"
+                + " FROM telegram_settings ORDER BY id LIMIT 5;"
+            )
+
+        parts.append("SELECT '===WEBHOOKS===';")
+        if "webhook_events" in schema:
+            parts.append(
+                "SELECT id,action,status,attempts,LEFT(COALESCE(last_error,''),240) FROM webhook_events "
+                "WHERE status <> 'done' AND TRIM(COALESCE(last_error,'')) <> '' ORDER BY id DESC LIMIT 20;"
+            )
+
+        parts.append("SELECT '===TRANSPORTS===';")
+        if "node_control_transports" in schema:
+            parts.append(
+                "SELECT node_id,desired_direction,active_direction,activating_generation,identity_revoked,"
+                "LEFT(COALESCE(last_error,''),200) FROM node_control_transports ORDER BY node_id;"
+            )
+        return "\n".join(parts)
+
+    def _parse_sections(self, raw: str) -> dict[str, list[list[str | None]]]:
+        sections: dict[str, list[list[str | None]]] = {}
+        current: str | None = None
+        for line in raw.splitlines():
+            if line.startswith("===") and line.endswith("==="):
+                current = line.strip("=")
+                sections[current] = []
+                continue
+            if current is None or line == "":
+                continue
+            sections[current].append([None if c == "NULL" else c for c in line.split("\t")])
+        return sections
+
+    def _parse_snapshot(self, sections: dict[str, list[list[str | None]]], schema_tables: list[str], missing_required: list[str], missing_core: list[str]) -> dict[str, Any]:
+        nodes = []
+        for r in sections.get("NODES", []):
+            if len(r) < 13:
+                continue
+            nodes.append({
+                "id": int(r[0] or 0), "name": r[1] or "", "address": r[2] or "",
+                "port": int(r[3] or 0), "api_port": int(r[4] or 0), "status": r[5] or "",
+                "xray_status": r[6] or "", "agent_status": r[7] or "",
+                "xray_config_mode": r[8] or "default", "desired_revision": int(r[9] or 0),
+                "applied_revision": int(r[10] or 0), "message": r[11] or "", "last_seen_at": r[12],
+                "xray_version": (r[13] or "") if len(r) > 13 else "",
+            })
+        custom_configs: dict[int, dict[str, Any]] = {}
+        for r in sections.get("CFGS", []):
+            if len(r) < 2:
+                continue
+            cfg = _decode_b64_json(r[1])
+            if cfg is not None:
+                custom_configs[int(r[0] or 0)] = cfg
+        master_config = None
+        for r in sections.get("MASTER_CFG", []):
+            master_config = _decode_b64_json(r[0] if r else None)
+            break
+        self._cfg_cache.update(custom_configs)
+
+        # Effective config per non-deleted node, exactly like the panel's NodeRawConfig:
+        # custom mode uses nodes.xray_config, everything else uses the master xray_config.
+        configs: dict[int, dict[str, Any]] = {}
+        for n in nodes:
+            if n["status"] == "deleted":
+                continue
+            nid = int(n["id"])
+            mode = (n.get("xray_config_mode") or "default").lower()
+            custom = custom_configs.get(nid)
+            if mode == "custom" and custom:
+                configs[nid] = custom
+            elif master_config is not None:
+                configs[nid] = copy.deepcopy(master_config)
+            elif custom:
+                configs[nid] = custom
+
+        ops = []
+        for r in sections.get("OPS", []):
+            if len(r) < 8:
+                continue
+            ops.append({
+                "id": int(r[0] or 0), "operation_type": r[1] or "",
+                "node_id": None if r[2] is None else int(r[2]), "status": r[3] or "",
+                "attempts": int(r[4] or 0), "last_error": r[5] or "",
+                "created_at": r[6], "updated_at": r[7],
+            })
+        inbounds = []
+        for r in sections.get("INBOUNDS", []):
+            if len(r) < 2:
+                continue
+            inbounds.append({
+                "id": int(r[0] or 0), "tag": r[1] or "",
+                "uplink": int(r[2] or 0) if len(r) > 2 else 0,
+                "downlink": int(r[3] or 0) if len(r) > 3 else 0,
+                "usage_coefficient": float(r[4] or 1) if len(r) > 4 else 1.0,
+            })
+        hosts = []
+        for r in sections.get("HOSTS", []):
+            if len(r) < 5:
+                continue
+            hosts.append({
+                "id": int(r[0] or 0), "remark": r[1] or "", "address": r[2] or "",
+                "port": None if r[3] is None else int(r[3]), "inbound_tag": r[4] or "",
+                "is_disabled": bool(int(r[5] or 0)) if len(r) > 5 else False,
+                "security": (r[6] or "") if len(r) > 6 else "",
+                "alpn": (r[7] or "") if len(r) > 7 else "",
+            })
+        services = []
+        for r in sections.get("SERVICES", []):
+            if len(r) < 2:
+                continue
+            services.append({"id": int(r[0] or 0), "name": r[1] or "",
+                             "used_traffic": int(r[2] or 0) if len(r) > 2 else 0})
+        service_hosts = []
+        for r in sections.get("SERVICE_HOSTS", []):
+            if len(r) < 2:
+                continue
+            service_hosts.append({"service_id": int(r[0] or 0), "host_id": int(r[1] or 0),
+                                  "sort": int(r[2] or 0) if len(r) > 2 else 0})
+        actions = []
+        for r in sections.get("ACTIONS", []):
+            if len(r) < 7:
+                continue
+            actions.append({
+                "id": int(r[0] or 0), "action_type": r[1] or "", "resource_type": r[2] or "",
+                "resource_key": r[3] or "", "summary": r[4] or "", "actor": r[5] or "",
+                "created_at": r[6],
+            })
+        st_rows = sections.get("SETTINGS", [])
+        st = st_rows[0] if st_rows else []
+        settings = {
+            "phpmyadmin_enabled": "1" if len(st) > 0 and str(st[0] or "0") in ("1", "true", "True") else "0",
+            "phpmyadmin_port": int(st[1] or 8080) if len(st) > 1 and str(st[1] or "").isdigit() else 8080,
+            "phpmyadmin_path": (st[2] or "/phpmyadmin/") if len(st) > 2 else "/phpmyadmin/",
+            "phpmyadmin_public_url": (st[3] or "") if len(st) > 3 else "",
+            "phpmyadmin_login_mode": (st[4] or "rebecca") if len(st) > 4 else "rebecca",
+            "row_present": bool(st_rows),
+        }
+        outbound_subs = []
+        for r in sections.get("OUTBOUND_SUBS", []):
+            if len(r) < 4:
+                continue
+            outbound_subs.append({
+                "id": int(r[0] or 0), "remark": r[1] or "",
+                "enabled": bool(int(r[2] or 0)),
+                "last_error": r[3] or "",
+                "last_updated": int(r[4] or 0) if len(r) > 4 else 0,
+                "fetched": (r[5] or "") if len(r) > 5 else "",
+            })
+        telegram = []
+        for r in sections.get("TELEGRAM", []):
+            if len(r) < 8:
+                continue
+            telegram.append({
+                "use_telegram": bool(int(r[0] or 0)),
+                "token_present": bool(int(r[1] or 0)),
+                "backup_enabled": bool(int(r[2] or 0)),
+                "backup_chat_id": int(r[3] or 0), "logs_chat_id": int(r[4] or 0),
+                "admin_chat_ids": r[5] or "[]",
+                "last_error": r[6] or "", "backup_last_error": r[7] or "",
+            })
+        webhooks = []
+        for r in sections.get("WEBHOOKS", []):
+            if len(r) < 5:
+                continue
+            webhooks.append({"id": int(r[0] or 0), "action": r[1] or "", "status": r[2] or "",
+                             "attempts": int(r[3] or 0), "last_error": r[4] or ""})
+        transports = []
+        for r in sections.get("TRANSPORTS", []):
+            if len(r) < 5:
+                continue
+            transports.append({
+                "node_id": int(r[0] or 0), "desired_direction": r[1] or "",
+                "active_direction": r[2] or "", "activating_generation": int(r[3] or 0),
+                "identity_revoked": bool(int(r[4] or 0)),
+                "last_error": (r[5] or "") if len(r) > 5 else "",
+            })
+        return {
+            "nodes": nodes, "configs": configs, "custom_configs": custom_configs,
+            "master_config": master_config, "ops": ops, "inbounds": inbounds, "hosts": hosts,
+            "services": services, "service_hosts": service_hosts, "actions": actions,
+            "settings": settings, "outbound_subs": outbound_subs, "telegram": telegram,
+            "webhooks": webhooks, "transports": transports,
+            "schema": {
+                "tables": schema_tables,
+                "missing_required": missing_required,
+                "missing_core": missing_core,
+            },
+        }
+
+    def _legacy_snapshot(self) -> dict[str, Any]:
+        """Fallback when information_schema is unavailable: the previous fixed query."""
         sql = """
 SELECT '===NODES===';
 SELECT id,name,address,port,api_port,status,xray_status,agent_status,xray_config_mode,desired_revision,applied_revision,LEFT(COALESCE(message,''),180),last_seen_at FROM nodes ORDER BY id;
@@ -75,88 +455,27 @@ SELECT id,action_type,resource_type,resource_key,LEFT(COALESCE(summary,''),160),
 SELECT '===SETTINGS===';
 SELECT phpmyadmin_enabled,phpmyadmin_port,phpmyadmin_path,COALESCE(phpmyadmin_public_url,''),COALESCE(phpmyadmin_login_mode,'') FROM settings LIMIT 1;
 """
-        raw = self._run_sql(sql)
-        sections: dict[str, list[list[str | None]]] = {}
-        current: str | None = None
-        for line in raw.splitlines():
-            if line.startswith("===") and line.endswith("==="):
-                current = line.strip("=")
-                sections[current] = []
-                continue
-            if current is None or line == "":
-                continue
-            sections[current].append([None if c == "NULL" else c for c in line.split("\t")])
+        sections = self._parse_sections(self._run_sql(sql))
+        snap = self._parse_snapshot(sections, [], [], [])
+        # Legacy snapshot has no master table: custom configs are the effective configs.
+        snap["configs"] = {nid: cfg for nid, cfg in snap["custom_configs"].items()}
+        snap["schema"] = {}
+        return snap
 
-        nodes = []
-        for r in sections.get("NODES", []):
-            if len(r) < 13:
-                continue
-            nodes.append({
-                "id": int(r[0] or 0), "name": r[1] or "", "address": r[2] or "",
-                "port": int(r[3] or 0), "api_port": int(r[4] or 0), "status": r[5] or "",
-                "xray_status": r[6] or "", "agent_status": r[7] or "",
-                "xray_config_mode": r[8] or "", "desired_revision": int(r[9] or 0),
-                "applied_revision": int(r[10] or 0), "message": r[11] or "", "last_seen_at": r[12],
-            })
-        configs: dict[int, dict[str, Any]] = {}
-        for r in sections.get("CFGS", []):
-            if len(r) < 2 or not r[1]:
-                continue
-            try:
-                nid = int(r[0] or 0)
-                cfg = json.loads(base64.b64decode("".join(str(r[1]).split())).decode("utf-8"))
-                configs[nid] = cfg
-            except Exception:  # noqa: BLE001
-                continue
-        self._cfg_cache.update(configs)
-        ops = []
-        for r in sections.get("OPS", []):
-            if len(r) < 8:
-                continue
-            ops.append({
-                "id": int(r[0] or 0), "operation_type": r[1] or "",
-                "node_id": None if r[2] is None else int(r[2]), "status": r[3] or "",
-                "attempts": int(r[4] or 0), "last_error": r[5] or "",
-                "created_at": r[6], "updated_at": r[7],
-            })
-        inbounds = []
-        for r in sections.get("INBOUNDS", []):
-            if len(r) < 5:
-                continue
-            inbounds.append({
-                "id": int(r[0] or 0), "tag": r[1] or "", "uplink": int(r[2] or 0),
-                "downlink": int(r[3] or 0), "usage_coefficient": float(r[4] or 1),
-            })
-        hosts = []
-        for r in sections.get("HOSTS", []):
-            if len(r) < 8:
-                continue
-            hosts.append({
-                "id": int(r[0] or 0), "remark": r[1] or "", "address": r[2] or "",
-                "port": None if r[3] is None else int(r[3]), "inbound_tag": r[4] or "",
-                "is_disabled": bool(int(r[5] or 0)), "security": r[6] or "", "alpn": r[7] or "",
-            })
-        actions = []
-        for r in sections.get("ACTIONS", []):
-            if len(r) < 7:
-                continue
-            actions.append({
-                "id": int(r[0] or 0), "action_type": r[1] or "", "resource_type": r[2] or "",
-                "resource_key": r[3] or "", "summary": r[4] or "", "actor": r[5] or "",
-                "created_at": r[6],
-            })
-        settings = {
-            "phpmyadmin_enabled": "1" if sections.get("SETTINGS") and str(sections["SETTINGS"][0][0] or "0") in ("1", "true", "True") else "0",
-            "phpmyadmin_port": int(sections["SETTINGS"][0][1] or 2096)
-            if sections.get("SETTINGS") and str(sections["SETTINGS"][0][1] or "").isdigit() else 2096,
-            "phpmyadmin_path": (sections["SETTINGS"][0][2] or "/phpmyadmin/") if sections.get("SETTINGS") else "/phpmyadmin/",
-            "phpmyadmin_public_url": (sections["SETTINGS"][0][3] or "") if sections.get("SETTINGS") else "",
-            "phpmyadmin_login_mode": (sections["SETTINGS"][0][4] or "") if sections.get("SETTINGS") else "",
-        }
-        return {
-            "nodes": nodes, "configs": configs, "ops": ops, "inbounds": inbounds,
-            "hosts": hosts, "actions": actions, "settings": settings,
-        }
+    def snapshot(self) -> dict[str, Any]:
+        """Fetch all audit data in at most two mysql invocations (schema + data)."""
+        try:
+            schema = self.schema()
+        except Exception:  # noqa: BLE001
+            return self._legacy_snapshot()
+        if not schema:
+            return self._legacy_snapshot()
+        tables = sorted(schema)
+        missing_required = [t for t in REQUIRED_TABLES if t not in schema]
+        missing_core = [t for t in CORE_TABLES if t not in schema]
+        raw = self._run_sql(self._snapshot_sql(schema))
+        sections = self._parse_sections(raw)
+        return self._parse_snapshot(sections, tables, missing_required, missing_core)
 
     # ---- nodes -----------------------------------------------------------
     def nodes(self) -> list[dict[str, Any]]:
@@ -189,22 +508,32 @@ SELECT phpmyadmin_enabled,phpmyadmin_port,phpmyadmin_path,COALESCE(phpmyadmin_pu
     def active_nodes(self) -> list[dict[str, Any]]:
         return [n for n in self.nodes() if n["status"] != "deleted"]
 
+    def _master_config(self) -> dict[str, Any] | None:
+        try:
+            b64 = self.scalar(
+                "SELECT REPLACE(REPLACE(TO_BASE64(data),CHAR(10),''),CHAR(13),'') "
+                "FROM xray_config WHERE id=1 LIMIT 1"
+            )
+        except PanelError:
+            return None
+        return _decode_b64_json(b64)
+
     def node_config(self, node_id: int) -> dict[str, Any]:
+        """Effective config of a node: custom config, otherwise the master xray_config."""
         nid = int(node_id)
         if nid in self._cfg_cache:
             return copy.deepcopy(self._cfg_cache[nid])
-        # TO_BASE64 wraps lines at 76 chars; remove newlines before decoding.
-        b64 = self.scalar(
-            f"SELECT REPLACE(REPLACE(TO_BASE64(xray_config), CHAR(10), ''), CHAR(13), '') "
+        rows = self.query(
+            f"SELECT LOWER(COALESCE(xray_config_mode,'default')), "
+            f"COALESCE(REPLACE(REPLACE(TO_BASE64(xray_config),CHAR(10),''),CHAR(13),''),'') "
             f"FROM nodes WHERE id={nid}"
         )
-        if not b64:
-            raise PanelError(f"node {nid} has no xray_config")
-        b64 = "".join(str(b64).split())
-        try:
-            cfg = json.loads(base64.b64decode(b64).decode("utf-8"))
-        except Exception as exc:  # noqa: BLE001
-            raise PanelError(f"node {nid} config is not valid JSON: {exc}") from exc
+        mode = (rows[0][0] or "default") if rows and rows[0] else "default"
+        cfg = _decode_b64_json(rows[0][1]) if rows and len(rows[0]) > 1 else None
+        if mode != "custom" or cfg is None:
+            cfg = self._master_config()
+        if cfg is None:
+            raise PanelError(f"node {nid} has no xray_config and master config is empty")
         self._cfg_cache[nid] = cfg
         return copy.deepcopy(cfg)
 
@@ -213,8 +542,15 @@ SELECT phpmyadmin_enabled,phpmyadmin_port,phpmyadmin_path,COALESCE(phpmyadmin_pu
         b64 = base64.b64encode(payload).decode("ascii")
         if any(c not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=" for c in b64):
             raise PanelError("unexpected characters in base64 payload")
+        set_mode = ""
+        try:
+            if "xray_config_mode" in self.schema().get("nodes", set()):
+                # The panel ignores nodes.xray_config while the mode is "default".
+                set_mode = ", xray_config_mode='custom'"
+        except Exception:  # noqa: BLE001
+            pass
         sql = (
-            f"UPDATE nodes SET xray_config=CONVERT(FROM_BASE64('{b64}') USING utf8mb4), "
+            f"UPDATE nodes SET xray_config=CONVERT(FROM_BASE64('{b64}') USING utf8mb4){set_mode}, "
             f"desired_revision=desired_revision+1 WHERE id={int(node_id)}; "
             f"SELECT desired_revision FROM nodes WHERE id={int(node_id)}"
         )
@@ -290,18 +626,26 @@ SELECT phpmyadmin_enabled,phpmyadmin_port,phpmyadmin_path,COALESCE(phpmyadmin_pu
         return out
 
     def stuck_operations(self, active_node_ids: list[int], older_minutes: int = 10) -> list[dict[str, Any]]:
-        if not active_node_ids:
-            return []
-        ids = ",".join(str(int(x)) for x in active_node_ids)
+        """Open operations older than the threshold, including stale running rows.
+
+        The panel's maintenance recovers stale 'running' rows and drops operations of
+        deleted nodes; anything still open after the threshold is really stuck.
+        """
+        cond = "node_id IN (SELECT id FROM nodes WHERE LOWER(COALESCE(status,''))='deleted')"
+        if active_node_ids:
+            ids = ",".join(str(int(x)) for x in active_node_ids)
+            cond = f"node_id IN ({ids}) OR {cond}"
         sql = (
             "SELECT id,operation_type,node_id,status,attempts,"
             "LEFT(REPLACE(REPLACE(COALESCE(last_error,''),CHAR(10),' '),CHAR(13),' '),240),"
             "created_at,updated_at FROM node_operations "
-            f"WHERE node_id IN ({ids}) AND status IN ('pending','retrying') "
+            f"WHERE ({cond}) AND status IN ('pending','retrying','running') "
             f"AND updated_at <= NOW() - INTERVAL {int(older_minutes)} MINUTE ORDER BY id"
         )
         out = []
         for r in self.query(sql):
+            if len(r) < 8:
+                continue
             out.append(
                 {
                     "id": int(r[0] or 0),

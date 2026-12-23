@@ -225,7 +225,12 @@ def usage(flag):
     for l in sh("df " + flag + " -x tmpfs -x devtmpfs -x overlay -x squashfs 2>/dev/null").splitlines()[1:]:
         p = l.split()
         if len(p) >= 6 and p[4].rstrip("%").isdigit():
-            rows.append({"mount": " ".join(p[5:]), "used": int(p[4].rstrip("%"))})
+            row = {"mount": " ".join(p[5:]), "used": int(p[4].rstrip("%"))}
+            try:
+                row["free_mb"] = int(p[3]) // 1024
+            except Exception:
+                pass
+            rows.append(row)
     return rows
 
 def read(path):

@@ -31,6 +31,39 @@ HINTS: dict[str, str] = {
     "log_panel_db_error": "وضعیت MySQL/MariaDB، رمز کاربر دیتابیس و فضای دیسک پنل را بررسی کنید.",
     "log_oom": "کمبود RAM یا پر شدن conntrack: free -h و dmesg -T",
     "log_node_grpc": "پورت api/agent نود و فایروال بین پنل و نود را بررسی کنید.",
+    "node_agent_degraded": "پیام نود در ستون message آمده؛ ایجنت را ری‌استارت کنید و لاگ rebecca-node را ببینید.",
+    "cfg_invalid_structure": "کانفیگ ذخیره‌شده ناقص است (inbounds/outbounds ندارد)؛ در داشبورد بخش Xray آن را بازبینی و ذخیره کنید.",
+    "cfg_inbound_tag_missing": "همهٔ اینباندها باید تگ یکتا داشته باشند؛ تگ خالی را در کانفیگ Xray پر کنید.",
+    "cfg_inbound_tag_invalid": "کاراکتر کاما در تگ اینباند مجاز نیست؛ نام تگ را در کانفیگ Xray عوض کنید.",
+    "cfg_duplicate_inbound_tag": "تگ اینباند تکراری است و Xray کانفیگ را رد می‌کند؛ تگ‌ها را یکتا کنید.",
+    "cfg_duplicate_outbound_tag": "تگ اوتباند تکراری است؛ در کانفیگ Xray تگ‌ها را یکتا کنید.",
+    "cfg_outbound_tag_missing": "یک اوتباند بدون تگ در کانفیگ هست؛ تگ برایش بگذارید.",
+    "cfg_inbound_invalid": "پیام دقیق اعتبارسنجی خود پنل در جزئیات آمده؛ همان مورد (پورت، flow، REALITY، Shadowsocks 2022، شبکه) را در کانفیگ Xray اصلاح کنید.",
+    "cfg_duplicate_port": "دو اینباند روی یک پورت در یک کانفیگ گوش می‌دهند؛ یکی را تغییر دهید یا fallback درست کنید.",
+    "cfg_routing_missing_outbound": "قانون روتینگ به اوتباندی اشاره می‌کند که در کانفیگ نیست؛ Xray آن را رد می‌کند یا ترافیک مسیر درست نمی‌رود.",
+    "cfg_routing_missing_inbound": "قانون روتینگ به اینباندی اشاره می‌کند که در کانفیگ نیست؛ تگ را اصلاح یا قانون را حذف کنید.",
+    "cfg_outbound_invalid": "اوتباند مدیریت‌شده (tor/windscribe/psiphon) باید SOCKS روی loopback با پورت مجاز باشد؛ تنظیماتش را درست کنید.",
+    "cfg_cert_file": "فایل گواهی/کلید TLS که کانفیگ به آن اشاره می‌کند روی سرور پنل خوانا نیست؛ پنل این فایل‌ها را قبل از ارسال به نود داخل کانفیگ می‌کند و نبودشان باعث خطای نود می‌شود.",
+    "cfg_cert_expired": "گواهی TLS منقضی شده؛ از بخش مدیریت گواهی پنل تمدید/جایگزین کنید.",
+    "cfg_cert_expiring": "گواهی TLS نزدیک انقضاست؛ همین حالا تمدید کنید.",
+    "cfg_cert_mismatch": "گواهی و کلید خصوصی با هم جفت نیستند؛ فایل‌های درست را در کانفیگ بگذارید.",
+    "host_unknown_inbound": "این هاست به تگی اشاره می‌کند که در هیچ کانفیگ ذخیره‌شده‌ای نیست؛ در داشبورد پنل هاست را اصلاح یا حذف کنید.",
+    "service_empty": "این سرویس هیچ هاستی ندارد؛ کاربرانش اشتراک خالی می‌گیرند. هاست به سرویس اضافه کنید.",
+    "service_host_dangling": "اتصال سرویس به هاست حذف‌شده در جدول service_hosts مانده؛ در پنل سرویس را ویرایش و هاست‌ها را دوباره ذخیره کنید.",
+    "host_invalid": "آدرس/پورت/تگ اینباند هاست ناقص است؛ در بخش هاست‌های پنل اصلاحش کنید.",
+    "db_table_missing": "جدول ضروری دیتابیس پنل نیست؛ restore یا migration پنل (rebecca migrate up) کامل نشده است.",
+    "db_settings_missing": "ردیف تنظیمات پنل نیست؛ پنل را یک‌بار اجرا/مهاجرت کنید تا ردیف settings ساخته شود.",
+    "panel_operation_error": "عملیات پنل روی این نود در حال retry با خطاست؛ علت در last_error آمده. اتصال نود/کانفیگ را بررسی کنید.",
+    "panel_global_op_stuck": "عملیات سراسری پنل (مثل sync_config master) بیش از حد در صف مانده؛ سرویس پنل/coordinator و اتصال نودها را بررسی کنید.",
+    "deleted_node_operation": "عملیات باز نود حذف‌شده در صف مانده؛ با تأیید شما done می‌شود (پنل هم این ردیف‌ها را drop می‌کند).",
+    "outbound_sub_error": "اشتراک اوتباند پنل در آخرین به‌روزرسانی خطا داشته؛ URL و دسترسی خروجی سرور را بررسی کنید.",
+    "panel_telegram_error": "خطای ربات تلگرام پنل را در تنظیمات تلگرام داشبورد ببینید (توکن/پروکسی/شبکه).",
+    "panel_backup_error": "بکاپ تلگرامی پنل خطا داشته؛ مقصد و توکن را در تنظیمات تلگرام بررسی کنید.",
+    "panel_telegram_token_missing": "تلگرام یا بکاپ فعال است ولی api_token خالی است؛ توکن ربات را در تنظیمات وارد کنید.",
+    "panel_backup_destination_missing": "بکاپ زمان‌بندی‌شده فعال است ولی backup_chat_id/logs_chat_id/ادمین خالی است؛ مقصد را تنظیم کنید.",
+    "webhook_error": "وبهوک پنل در ارسال رویداد خطا داشته؛ آدرس/secret و دسترسی سرور را بررسی کنید.",
+    "node_transport_revoked": "هویت مدیریتی معکوس نود باطل شده؛ باید با rotate-control-certificate و bootstrap جدید دوباره ثبت شود.",
+    "node_transport_error": "اتصال مدیریتی نود خطا دارد؛ در داشبورد «Test saved connection» را بزنید و جهت/پروکسی را بررسی کنید.",
 }
 
 
@@ -48,13 +81,17 @@ def findings(probe: dict[str, Any]) -> list[tuple[str, str, str, str, str]]:
             out.append(("critical" if value >= crit else "warn", code, title, detail, target))
 
     for d in h.get("disks") or []:
-        level(d["used"], 90, 95, "health_disk", f"دیسک {d['mount']} {d['used']}٪ پر است", f"mount={d['mount']}", d["mount"])
+        detail = f"mount={d['mount']}" + (f" free={d['free_mb']}MB" if d.get("free_mb") is not None else "")
+        level(d["used"], 90, 95, "health_disk", f"دیسک {d['mount']} {d['used']}٪ پر است", detail, d["mount"])
     for d in h.get("inodes") or []:
         level(d["used"], 90, 95, "health_inode", f"inode مسیر {d['mount']} {d['used']}٪ پر است", f"mount={d['mount']}")
     total, avail = h.get("mem_total_kb") or 0, h.get("mem_available_kb")
     if total and avail is not None:
         used = round(100 * (1 - avail / total))
-        level(used, 90, 97, "health_memory", f"حافظه {used}٪ مصرف شده", f"available={avail // 1024}MB")
+        free_mb = avail // 1024
+        # Panel system.ResourceIssues: >=95% with <128 MiB free is an error.
+        crit_at = 97 if free_mb >= 128 else 95
+        level(used, 90, crit_at, "health_memory", f"حافظه {used}٪ مصرف شده", f"available={free_mb}MB")
     load, cpus = probe.get("loadavg"), h.get("cpus") or 0
     if load and cpus:
         level(load[1] / cpus, 2, 4, "health_load", "بار CPU بالاست", f"load5={load[1]} cpus={cpus}")
