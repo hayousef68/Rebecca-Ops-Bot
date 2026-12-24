@@ -77,14 +77,9 @@ def _ports_from_l3(entry: dict[str, Any]) -> list[int]:
 
 
 def _parse_dt(value: str | None) -> dt.datetime | None:
-    if not value:
-        return None
-    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
-        try:
-            return dt.datetime.strptime(value[:19], fmt)
-        except ValueError:
-            continue
-    return None
+    from .timeutil import parse_utc
+
+    return parse_utc(value)
 
 
 def _listener_owners(probe: dict[str, Any], port: int) -> list[dict[str, Any]]:
@@ -235,10 +230,12 @@ def run_audit(
         nid = n["id"]
         if n["status"] in ("disabled", "limited"):
             continue
+        connecting = n["status"] == "connecting"  # transient in the panel (nodecontroller); not an outage by itself
         if n["status"] != "connected":
-            report.add(Finding("critical", "node_not_connected", f"نود {nid} ({n['name']}) وصل نیست",
+            report.add(Finding("warn" if connecting else "critical", "node_not_connected",
+                               f"نود {nid} ({n['name']}) " + ("در حال اتصال است" if connecting else "وصل نیست"),
                                f"status={n['status']} agent={n['agent_status']} message={n['message']}", node_id=nid))
-        if n["xray_status"] != "running":
+        if n["xray_status"] != "running" and not connecting:
             report.add(Finding("critical", "node_xray_not_running", f"Xray نود {nid} در حال اجرا نیست",
                                f"xray_status={n['xray_status']}", node_id=nid))
         if n["agent_status"] == "degraded" and (n.get("message") or "").strip():

@@ -21,7 +21,10 @@ def is_xray_proc(proc: dict[str, Any]) -> bool:
 
 
 def is_agent_proc(proc: dict[str, Any]) -> bool:
-    return "rebecca-node" in (proc.get("args") or "") or "rebecca-node" in (proc.get("exe") or "")
+    """The rebecca-node binary itself (installed as <app>/bin/rebecca-node), not any command
+    that merely mentions it, such as `journalctl -fu rebecca-node` or `vim .../rebecca-node/.env`."""
+    argv0 = (proc.get("args") or "").split(" ", 1)[0]
+    return os.path.basename(proc.get("exe") or "") == "rebecca-node" or os.path.basename(argv0) == "rebecca-node"
 
 
 def is_backpack_proc(proc: dict[str, Any]) -> bool:

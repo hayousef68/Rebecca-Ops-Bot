@@ -14,7 +14,7 @@ PANEL_HOST = "panel-host"
 _UNIT = re.compile(r"^[A-Za-z0-9_.@:-]+$")
 
 SECTIONS: list[tuple[str, tuple[str, ...]]] = [
-    ("اتصال پنل و سرورها", ("server_", "servers_", "panel_unreachable", "net_")),
+    ("اتصال پنل و سرورها", ("server_", "servers_", "panel_unreachable", "panel_not_listening", "panel_unhealthy", "panel_slow", "panel_sqlite", "net_")),
     ("سلامت سیستم (دیسک، رم، CPU، ساعت)", ("health_disk", "health_inode", "health_memory", "health_load", "health_conntrack", "health_time")),
     ("سرویس‌ها و کانتینرها", ("health_service", "health_docker")),
     ("گواهی TLS و phpMyAdmin", ("health_cert", "phpmyadmin_")),
@@ -50,6 +50,9 @@ def _plan(cfg: dict[str, Any], f: Any) -> tuple[str, str, str] | None:
             f"systemctl is-enabled -q {u} || {{ echo 'service is disabled'; exit 1; }}\n"
             f"systemctl reset-failed {u}; systemctl restart {u} && sleep 3 && systemctl is-active {u}"
         )
+    if code in ("panel_not_listening", "panel_unhealthy", "panel_sqlite_wal_large") and target.endswith(".service") and _UNIT.match(target):
+        u = shlex.quote(target)
+        return "shell", f"ری‌استارت سرویس پنل {target}", f"systemctl restart {u} && sleep 6 && systemctl is-active {u}"
     if code == "health_docker" and _UNIT.match(target):
         return "shell", f"ری‌استارت کانتینر {target}", f"docker restart {shlex.quote(target)}"
     if code == "health_disk":

@@ -44,6 +44,8 @@ def ghost_units(
                 continue
             stated = {int(m) for line in _PORT_LINE.findall(u.get("text", "")) for m in _NUMBER.findall(line)
                       if 1024 <= int(m) <= 65535}
+            if str(u.get("env_port") or "").isdigit():
+                stated.add(int(u["env_port"]))
             if not stated or stated & ports:
                 continue
             out.append({"server_alias": alias, "unit": name, "path": path, "enabled": u.get("enabled", ""),

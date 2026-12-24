@@ -751,13 +751,6 @@ def panel_findings(cfg: dict[str, Any], ssh: SSHManager, snap: dict[str, Any],
 
 
 def _parse_dt(value: Any) -> Any:
-    import datetime as dt
-    if not value:
-        return None
-    text = str(value)[:19]
-    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
-        try:
-            return dt.datetime.strptime(text, fmt)
-        except ValueError:
-            continue
-    return None
+    from .timeutil import parse_utc
+
+    return parse_utc(value)

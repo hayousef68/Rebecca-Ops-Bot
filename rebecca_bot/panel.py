@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import base64
+import re
+import shlex
 import copy
 import json
 from typing import Any
@@ -27,6 +29,93 @@ def _decode_b64_json(value: Any) -> dict[str, Any] | None:
         return None
 
 
+# Runs SQL against the panel's SQLite file on the panel host. It mimics `mysql -N -B`
+# output (tab separated, NULL, escaped) so one parser serves both backends.
+_SQLITE_RUNNER = r'''
+import base64, os, re, sqlite3, urllib.parse
+sql = base64.b64decode(os.environ["OPSBOT_SQL"]).decode()
+path = os.environ["OPSBOT_DB"]
+
+def split(text):
+    out, cur, quote = [], [], None
+    for ch in text:
+        if quote:
+            cur.append(ch)
+            quote = None if ch == quote else quote
+        elif ch in "'\"":
+            quote = ch
+            cur.append(ch)
+        elif ch == ";":
+            s = "".join(cur).strip()
+            out += [s] if s else []
+            cur = []
+        else:
+            cur.append(ch)
+    s = "".join(cur).strip()
+    return out + ([s] if s else [])
+
+stmts = split(sql)
+ro = all(re.match(r"(?is)\s*(select|pragma)\b", s) for s in stmts)
+conn = sqlite3.connect("file:" + urllib.parse.quote(path) + ("?mode=ro" if ro else ""), uri=True, timeout=30)
+conn.isolation_level = None
+conn.execute("PRAGMA busy_timeout=30000")
+conn.create_function("TO_BASE64", 1, lambda v: None if v is None else base64.b64encode(v if isinstance(v, (bytes, bytearray)) else str(v).encode()).decode())
+conn.create_function("FROM_BASE64", 1, lambda v: None if v is None else base64.b64decode(v).decode("utf-8", "replace"))
+conn.create_function("LEFT", 2, lambda s, n: None if s is None else str(s)[:int(n)])
+
+def fmt(v):
+    if v is None:
+        return "NULL"
+    if isinstance(v, (bytes, bytearray)):
+        v = v.decode("utf-8", "replace")
+    return str(v).replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n").replace("\r", "\\r")
+
+for s in stmts:
+    cur = conn.execute(s)
+    if cur.description:
+        for row in cur.fetchall():
+            print("\t".join(fmt(v) for v in row))
+'''
+
+# Reads the panel's own .env and prints only what the bot needs (never the password).
+_DETECT_SCRIPT = r'''
+import glob, json, os, sys
+from urllib.parse import urlparse
+cands = [c for c in [os.environ.get("OPSBOT_ENV", "")] if c] + ["/opt/rebecca/.env"] + sorted(glob.glob("/opt/*/.env"))
+for path in cands:
+    try:
+        lines = open(path).read().splitlines()
+    except OSError:
+        continue
+    kv = {}
+    for l in lines:
+        l = l.strip()
+        if l and not l.startswith("#") and "=" in l:
+            k, v = l.split("=", 1)
+            kv[k.strip()] = v.strip().strip(chr(34)).strip(chr(39))
+    url = kv.get("SQLALCHEMY_DATABASE_URL") or kv.get("DATABASE_URL")
+    if not url:
+        continue
+    if url.startswith("sqlite"):
+        p = url.split("sqlite:///", 1)[1] if url.startswith("sqlite:///") else urlparse(url).path
+        print(json.dumps({"backend": "sqlite", "path": p, "env": path}))
+    else:
+        print(json.dumps({"backend": "mysql", "database": urlparse(url).path.lstrip("/").split("?")[0], "env": path}))
+    sys.exit(0)
+print(json.dumps({"backend": "unknown"}))
+'''
+
+_HOURS = re.compile(r"NOW\(\)\s*-\s*INTERVAL\s+(\d+)\s+(HOUR|MINUTE)", re.I)
+_CONVERT = re.compile(r"CONVERT\((FROM_BASE64\('[^']*'\))\s+USING\s+\w+\)", re.I)
+
+
+def to_sqlite(sql: str) -> str:
+    """The few MySQL-only constructs the bot uses, in SQLite form."""
+    sql = _HOURS.sub(lambda m: f"datetime('now','-{m.group(1)} {m.group(2).lower()}s')", sql)
+    sql = _CONVERT.sub(r"\1", sql)
+    return re.sub(r"START\s+TRANSACTION", "BEGIN IMMEDIATE", sql, flags=re.I)
+
+
 class PanelDB:
     """Rebecca panel database access through SSH + mysql CLI.
 
@@ -48,8 +137,44 @@ class PanelDB:
         self.database = cfg["panel"].get("database", "rebecca")
         self._cfg_cache: dict[int, dict[str, Any]] = {}
         self._schema: dict[str, set[str]] | None = None
+        self._pcfg = cfg["panel"]
+        self.backend: str | None = None  # "mysql" | "sqlite", detected lazily
+        self.sqlite_path: str = str(self._pcfg.get("sqlite_path") or "")
+
+    def detect_backend(self) -> str:
+        """Ask the panel host which database the panel really uses (from its own .env)."""
+        if self.backend:
+            return self.backend
+        forced = str(self._pcfg.get("db_backend") or "auto").lower()
+        if forced == "sqlite" and self.sqlite_path:
+            self.backend = "sqlite"
+            return self.backend
+        if forced == "mysql":
+            self.backend = "mysql"
+            return self.backend
+        found: dict[str, Any] = {}
+        env = shlex.quote(str(self._pcfg.get("env_file") or ""))
+        try:
+            res = self.ssh.run(self.server, f"OPSBOT_ENV={env} python3 -c {shlex.quote(_DETECT_SCRIPT)}", timeout=30)
+            found = json.loads(res.stdout.strip().splitlines()[-1]) if res.rc == 0 and res.stdout.strip() else {}
+        except Exception:  # noqa: BLE001 - fall back to the historical MySQL behaviour
+            found = {}
+        self.backend = "sqlite" if found.get("backend") == "sqlite" else "mysql"
+        if self.backend == "sqlite":
+            self.sqlite_path = self.sqlite_path or str(found.get("path") or "")
+        elif found.get("database"):
+            self.database = str(found["database"])  # the panel's own .env is authoritative
+        return self.backend
 
     def _run_sql(self, sql: str) -> str:
+        if self.detect_backend() == "sqlite":
+            b64 = base64.b64encode(to_sqlite(sql).encode("utf-8")).decode("ascii")
+            script = (f"OPSBOT_SQL={b64} OPSBOT_DB={shlex.quote(self.sqlite_path)} "
+                      f"python3 -c {shlex.quote(_SQLITE_RUNNER)}")
+            res = self.ssh.run(self.server, script, timeout=90)
+            if res.rc != 0:
+                raise PanelError(f"panel query failed: {(res.stderr or res.stdout).strip()[-500:]}")
+            return res.stdout
         b64 = base64.b64encode(sql.encode("utf-8")).decode("ascii")
         script = f"set -o pipefail\necho {b64} | base64 -d | {self.mysql_bin} -N -B {self.database}"
         res = self.ssh.run(self.server, script, timeout=60)
@@ -81,10 +206,15 @@ class PanelDB:
         """table -> columns for the panel database (cached)."""
         if self._schema is not None:
             return self._schema
-        rows = self.query(
-            "SELECT TABLE_NAME, COLUMN_NAME FROM information_schema.columns "
-            "WHERE TABLE_SCHEMA = DATABASE()"
-        )
+        if self.detect_backend() == "sqlite":
+            rows = self.query(
+                "SELECT m.name, p.name FROM sqlite_master m JOIN pragma_table_info(m.name) p WHERE m.type='table'"
+            )
+        else:
+            rows = self.query(
+                "SELECT TABLE_NAME, COLUMN_NAME FROM information_schema.columns "
+                "WHERE TABLE_SCHEMA = DATABASE()"
+            )
         cols: dict[str, set[str]] = {}
         for r in rows:
             if len(r) >= 2 and r[0] and r[1]:

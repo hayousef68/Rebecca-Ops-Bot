@@ -36,6 +36,14 @@ PATTERNS: list[tuple[str, str, str, str, str | None]] = [
     ("panel_telegram_network", r"telegram\.error\.NetworkError|httpx\.(ConnectError|ReadError)|httpcore\.(ConnectError|ReadError)", "warn", "خطای شبکه ربات تلگرام پنل (گذرا)", None),
     ("panel_db_error", r"sqlalchemy\.exc\.|database is locked|OperationalError|Access denied for user|Lost connection to MySQL|Can't connect to MySQL|MySQL server has gone away|Too many connections", "critical", "خطای دیتابیس پنل", None),
     ("oom", r"out of memory|oom-kill|killed process|too many orphaned|nf_conntrack: table full", "critical", "فشار حافظه/سوکت روی سرور", None),
+    # ---- Rebecca (Go) panel and node: messages taken from the panel source, format "[Component] LEVEL text"
+    ("panel_db_failure", r"\[Database\] (ERROR|WARN)|Error 10(45|49|53)\b|driver: bad connection|invalid connection|SQLITE_BUSY|unable to open database file|disk I/O error|database disk image is malformed", "critical", "خطای دیتابیس پنل (قفل/اتصال/فایل)", None),
+    ("panel_node_health_sweep", r"node health sweep incomplete", "warn", "بررسی سلامت نودها ناقص ماند (برخی نودها پاسخ نمی‌دهند)", None),
+    ("panel_node_gave_up", r"update service on node \d+ gave up|global .+ failed for node=\d+|node \d+ could not queue a full sync", "warn", "پنل از رساندن تغییر به یک نود ناامید شد", "stuck_ops"),
+    ("panel_node_sync_failed", r"node sync (could not list open work|global fan-out failed|maintenance failed)|recovery worker failed|failed to replace startup operation queue", "warn", "همگام‌سازی نودها در پنل خطا دارد", None),
+    ("panel_usage_failed", r"usage (collection|flush|history flush|history compaction|queue cleanup) failed", "warn", "ثبت مصرف کاربران خطا دارد (دیتابیس یا ارتباط نود)", None),
+    ("panel_cert_renewal", r"certificate auto-renewal warning", "warn", "تمدید خودکار گواهی پنل هشدار داد", None),
+    ("go_panic", r"goroutine \d+ \[(running|runnable)|fatal error: (concurrent map|all goroutines|out of memory|runtime)", "critical", "کرش پنل/نود (panic Go)", "restart_agent"),
     ("panel_generic_error", r"(?-i:\bERROR\b|\bFATAL\b)|level=error|\"level\":\s*\"error\"|\[error\]|Traceback \(most recent call last\)", "warn", "خطای ناشناخته در لاگ", None),
 ]
 

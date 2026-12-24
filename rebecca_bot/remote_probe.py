@@ -163,8 +163,78 @@ for l in sh("systemctl list-unit-files 'rebecca-node*' --type=service --no-legen
             text = open(info["FragmentPath"]).read(3000)
         except Exception:
             pass
-    node_units.append({"unit": p[0], "enabled": p[1], "active": info.get("ActiveState", ""), "path": info.get("FragmentPath", ""), "text": text})
+    env_port = ""
+    wd = re.search(r"(?m)^WorkingDirectory=(/\S+)", text)
+    if wd:
+        try:
+            m = re.search(r"(?m)^SERVICE_PORT=[\"']?(\d{2,5})", open(wd.group(1) + "/.env").read())
+            env_port = m.group(1) if m else ""
+        except Exception:
+            pass
+    node_units.append({"unit": p[0], "enabled": p[1], "active": info.get("ActiveState", ""), "path": info.get("FragmentPath", ""), "text": text, "env_port": env_port})
 out["node_units"] = node_units
+
+# Rebecca master: facts from its own .env (no secrets leave this script) and a real liveness test.
+def parse_env(path):
+    kv = {}
+    try:
+        for line in open(path).read().splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                kv[k.strip()] = v.strip().strip('"').strip("'")
+    except Exception:
+        return None
+    return kv
+
+for envf in sorted(glob.glob("/opt/*/.env")):
+    kv = parse_env(envf)
+    url = (kv or {}).get("SQLALCHEMY_DATABASE_URL") or (kv or {}).get("DATABASE_URL")
+    if not url:
+        continue
+    app_dir = os.path.dirname(envf)
+    port = kv.get("UVICORN_PORT") or "8000"
+    tls = bool(kv.get("UVICORN_SSL_CERTFILE"))
+    host = kv.get("UVICORN_HOST") or ""
+    target = host if host not in ("", "0.0.0.0", "::", "localhost") else "127.0.0.1"
+    env = {"app_dir": app_dir, "unit": os.path.basename(app_dir) + ".service", "port": port, "tls": tls,
+           "backend": "sqlite" if url.startswith("sqlite") else "mysql"}
+    if env["backend"] == "sqlite":
+        path = url.split("sqlite:///", 1)[1] if url.startswith("sqlite:///") else url.split("sqlite://", 1)[-1]
+        env["sqlite_path"] = path
+        try:
+            env["db_bytes"] = os.path.getsize(path)
+        except OSError:
+            env["db_bytes"] = None
+        try:
+            env["wal_bytes"] = os.path.getsize(path + "-wal")
+        except OSError:
+            env["wal_bytes"] = 0
+    out["panel_env"] = env
+    import ssl, urllib.error, urllib.request
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    t0 = time.time()
+    status, body = 0, ""
+    try:
+        with urllib.request.urlopen(("https" if tls else "http") + "://" + target + ":" + port + "/__rebecca_api/healthz", timeout=6, context=ctx) as r:
+            status, body = r.status, r.read(200).decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        status, body = e.code, e.read(200).decode("utf-8", "replace")
+    except Exception as e:
+        body = str(e)[:150]
+    out["panel_health"] = {"status": status, "ms": int((time.time() - t0) * 1000), "body": body.strip()[:150]}
+    cert = kv.get("UVICORN_SSL_CERTFILE")
+    if cert and cert.startswith("/"):
+        end = sh("openssl x509 -enddate -noout -in '" + cert.replace("'", "'\\''") + "' 2>/dev/null").strip()
+        if end.startswith("notAfter="):
+            try:
+                import ssl as _s
+                out["panel_cert"] = {"path": cert, "days_left": int((_s.cert_time_to_seconds(end[9:]) - time.time()) // 86400)}
+            except Exception:
+                pass
+    break
 out["backpack_configs"] = bconfigs
 out["backpack_logs"] = blogs
 
@@ -178,7 +248,7 @@ for u in list(units.keys()):
     log_units.add(u)
 for u in running_units.split():
     u = u.replace(".service", "")
-    if u in ("rebecca", "rebecca-webapp", "rebecca-bot") or u.startswith("backpack-l3-"):
+    if u.startswith("rebecca") or u.startswith("backpack-l3-"):
         log_units.add(u)
 log_since = int(time.time() - LOG_LOOKBACK_HOURS * 3600)
 unit_logs = {}

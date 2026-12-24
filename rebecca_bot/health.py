@@ -23,6 +23,18 @@ HINTS: dict[str, str] = {
     "ghost_host": "این هاست در اشتراک کاربران می‌آید ولی اینباندش روی هیچ نود فعالی نیست؛ حذفش کلاینت‌ها را از ناموجودها پاک می‌کند.",
     "ghost_unit": "سرویس نود حذف‌شده است و بعد از ری‌بوت دوباره بالا می‌آید و پورت را اشغال می‌کند.",
     "panel_inbound_missing": "ردیف اینباندهای قدیمی در پنل است؛ برای ایمنی خودکار پاک نمی‌شود (روی تنظیمات کاربران اثر دارد).",
+    "panel_not_listening": "سرویس پنل خاموش است یا روی پورت دیگری گوش می‌دهد؛ journalctl -u rebecca -n 80 را ببینید.",
+    "panel_unhealthy": "متن خطا از سلامت‌سنج خود پنل است (شامل ping دیتابیس)؛ دیتابیس و فضای دیسک را بررسی کنید.",
+    "panel_slow": "پنل جواب می‌دهد ولی کند است؛ بار CPU/رم و دیتابیس را ببینید.",
+    "panel_sqlite_missing": "مسیر SQLALCHEMY_DATABASE_URL در /opt/rebecca/.env را با فایل واقعی مقایسه کنید (بازیابی بکاپ؟).",
+    "panel_sqlite_wal_large": "پنل را ری‌استارت کنید تا checkpoint انجام شود و فایل WAL کوچک شود.",
+    "panel_db_failure": "خطای دیتابیس در لاگ پنل؛ SQLite: قفل/دسترسی فایل، MySQL: رمز و تعداد اتصال‌ها.",
+    "panel_node_health_sweep": "بعضی نودها به بررسی سلامت پاسخ نداده‌اند؛ نودهای قطع را در /check ببینید.",
+    "panel_node_gave_up": "پنل بعد از چند تلاش از رساندن تغییر به نود ناامید شد؛ ارتباط نود را درست و عملیات را دوباره صف کنید.",
+    "panel_node_sync_failed": "همگام‌سازی نودها خطا دارد؛ معمولاً ریشه‌اش دیتابیس یا نود قطع است.",
+    "panel_usage_failed": "ثبت مصرف شکست خورده؛ اگر ادامه دارد دیتابیس و اتصال نودها را بررسی کنید.",
+    "panel_cert_renewal": "تمدید گواهی پنل شکست خورده؛ دامنه و پورت 80 و certbot را بررسی کنید.",
+    "go_panic": "برنامه Go کرش کرده؛ بخش اطراف stack trace را در journalctl بخوانید و آن را گزارش دهید.",
     "health_cert": "گواهی را تمدید کنید (certbot renew یا acme.sh) و سرویس را ری‌استارت کنید.",
     "node_not_connected": "سرویس rebecca-node و باز بودن پورت ایجنت از سمت پنل را بررسی کنید.",
     "node_xray_not_running": "لاگ ایجنت نود را ببینید و کانفیگ را با xray -test بسنجید.",
@@ -105,6 +117,26 @@ def findings(probe: dict[str, Any]) -> list[tuple[str, str, str, str, str]]:
         if any(k in s["unit"] for k in ("rebecca", "xray", "backpack", "mysql", "mariadb", "nginx", "docker")):
             out.append(("critical", "health_service", f"سرویس {s['unit']} خراب یا متوقف است",
                         f"state={s['state']}", s["unit"]))
+    ph, penv = probe.get("panel_health"), probe.get("panel_env") or {}
+    if ph is not None:
+        unit, where = penv.get("unit", ""), f"{'https' if penv.get('tls') else 'http'}://127.0.0.1:{penv.get('port', '8000')}"
+        if ph["status"] == 0:
+            out.append(("critical", "panel_not_listening", f"پنل روی {where} پاسخ نمی‌دهد", ph.get("body", ""), unit))
+        elif ph["status"] != 200:
+            # /__rebecca_api/healthz pings the database itself, so its error text names the cause.
+            out.append(("critical", "panel_unhealthy", f"سلامت‌سنج پنل خطا می‌دهد (HTTP {ph['status']})", ph.get("body", ""), unit))
+        elif ph["ms"] > 2000:
+            out.append(("warn", "panel_slow", f"پاسخ پنل کند است ({ph['ms']}ms)", where, ""))
+    if penv.get("backend") == "sqlite":
+        if penv.get("db_bytes") is None:
+            out.append(("critical", "panel_sqlite_missing", "فایل دیتابیس SQLite پنل پیدا نشد", penv.get("sqlite_path", ""), ""))
+        elif (penv.get("wal_bytes") or 0) > 512 * 1024 * 1024:
+            out.append(("warn", "panel_sqlite_wal_large", f"فایل WAL دیتابیس {penv['wal_bytes'] // (1024 * 1024)}MB است",
+                        "checkpoint انجام نمی‌شود؛ معمولاً یک اتصال طولانی بازمانده است", unit))
+    pc = probe.get("panel_cert")
+    if pc and pc["days_left"] < 14:
+        title = "گواهی TLS پنل منقضی شده" if pc["days_left"] < 0 else f"گواهی TLS پنل تا {pc['days_left']} روز دیگر منقضی می‌شود"
+        out.append(("critical" if pc["days_left"] < 3 else "warn", "health_cert", title, pc["path"], pc["path"]))
     for c in h.get("certs") or []:
         days = c["days_left"]
         if days < 14:
@@ -117,8 +149,13 @@ def findings(probe: dict[str, Any]) -> list[tuple[str, str, str, str, str]]:
 
 def measure(probe: dict[str, Any], code: str, target: str) -> tuple[bool, str] | None:
     """Re-measure one check. None means it could not be measured (so nothing may be claimed)."""
+    if probe.get("probe_error"):
+        return None
+    if code in ("panel_not_listening", "panel_unhealthy", "panel_slow"):
+        ph = probe.get("panel_health")
+        return (ph["status"] == 200 and ph["ms"] <= 2000, f"HTTP {ph['status']} در {ph['ms']}ms") if ph else None
     h = probe.get("health")
-    if probe.get("probe_error") or not h:
+    if not h:
         return None
     if code in ("health_disk", "health_inode"):
         for d in h.get("disks" if code == "health_disk" else "inodes") or []:

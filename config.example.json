@@ -14,7 +14,10 @@
       "password": "CHANGE_ME"
     },
     "mysql_bin": "mysql",
-    "database": "rebecca"
+    "database": "rebecca",
+    "db_backend": "auto",
+    "sqlite_path": "",
+    "env_file": ""
   },
   "servers": {
     "de1": {
