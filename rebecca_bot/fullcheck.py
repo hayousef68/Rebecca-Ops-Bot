@@ -215,6 +215,12 @@ def measurements(report: Any) -> list[str]:
         out.append("دیتابیس پنل: پاسخ نداد")
     else:
         out.append(f"دیتابیس پنل: پاسخ داد ({len(report.active_nodes)} نود فعال)")
+    for alias, probe in report.host_probes.items():
+        ph = probe.get("panel_health")
+        if ph:
+            out.append(f"سرویس پنل ({alias}): متوقف است" if ph["status"] == -1 else
+                       f"سلامت‌سنج پنل ({alias}): {ph['scheme']}://127.0.0.1:{ph['port']} ← HTTP {ph['status'] or 'بدون پاسخ'}"
+                       + (f" در {ph['ms']}ms" if ph["status"] else ""))
     for n in report.active_nodes:
         net = report.net.get(n["id"])
         link = "—" if not net else (f"پورت باز {net['ms']}ms" if net.get("open") else "پورت بسته")

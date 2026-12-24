@@ -175,14 +175,22 @@ for l in sh("systemctl list-unit-files 'rebecca-node*' --type=service --no-legen
 out["node_units"] = node_units
 
 # Rebecca master: facts from its own .env (no secrets leave this script) and a real liveness test.
+# Mirrors the panel's own rules (internal/gateway/config.go): `export ` prefix allowed, the FIRST
+# occurrence of a key wins, the process environment beats the file, REBECCA_GATEWAY_ADDR beats
+# UVICORN_HOST/UVICORN_PORT.
 def parse_env(path):
     kv = {}
     try:
         for line in open(path).read().splitlines():
             line = line.strip()
-            if line and not line.startswith("#") and "=" in line:
-                k, v = line.split("=", 1)
-                kv[k.strip()] = v.strip().strip('"').strip("'")
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            if k.startswith("export "):
+                k = k[7:].strip()
+            if k and k not in kv:
+                kv[k] = v.strip().strip('"').strip("'")
     except Exception:
         return None
     return kv
@@ -193,11 +201,28 @@ for envf in sorted(glob.glob("/opt/*/.env")):
     if not url:
         continue
     app_dir = os.path.dirname(envf)
-    port = kv.get("UVICORN_PORT") or "8000"
-    tls = bool(kv.get("UVICORN_SSL_CERTFILE"))
-    host = kv.get("UVICORN_HOST") or ""
-    target = host if host not in ("", "0.0.0.0", "::", "localhost") else "127.0.0.1"
-    env = {"app_dir": app_dir, "unit": os.path.basename(app_dir) + ".service", "port": port, "tls": tls,
+    unit = os.path.basename(app_dir) + ".service"
+    # What the running process actually sees (systemd Environment= overrides the file).
+    pid = (sh("systemctl show " + unit + " -p MainPID --value 2>/dev/null").strip() or "0")
+    penv = {}
+    if pid.isdigit() and int(pid) > 0:
+        try:
+            for item in open("/proc/" + pid + "/environ", "rb").read().split(b"\0"):
+                if b"=" in item:
+                    k, v = item.split(b"=", 1)
+                    penv[k.decode("utf-8", "replace")] = v.decode("utf-8", "replace")
+        except Exception:
+            pass
+    def lookup(key, default=""):
+        return (penv.get(key) or "").strip() or (kv.get(key) or "").strip() or default
+    gateway = lookup("REBECCA_GATEWAY_ADDR")
+    if gateway:
+        host, _, port = gateway.rpartition(":")
+    else:
+        host, port = lookup("UVICORN_HOST", "0.0.0.0"), lookup("UVICORN_PORT", "8000")
+    tls = bool(lookup("UVICORN_SSL_CERTFILE"))
+    target = host if host not in ("", "0.0.0.0", "::", "[::]", "localhost") else "127.0.0.1"
+    env = {"app_dir": app_dir, "unit": unit, "port": port, "tls": tls,
            "backend": "sqlite" if url.startswith("sqlite") else "mysql"}
     if env["backend"] == "sqlite":
         path = url.split("sqlite:///", 1)[1] if url.startswith("sqlite:///") else url.split("sqlite://", 1)[-1]
@@ -217,21 +242,46 @@ for envf in sorted(glob.glob("/opt/*/.env")):
             logs += glob.glob(pat)
         env["binlog_mb"] = sum(os.path.getsize(x) for x in set(logs) if os.path.exists(x)) // (1024 * 1024)
     out["panel_env"] = env
+    active = sh("systemctl is-active " + unit + " 2>/dev/null").strip()
+    # Ports the panel process really listens on: configured port first, then whatever it owns.
+    listening = []
+    if pid.isdigit() and int(pid) > 0:
+        for l in sh("ss -ltnpH 2>/dev/null").splitlines():
+            m = re.search(r":(\d+)\s", l)
+            if m and ("pid=" + pid + ",") in l and m.group(1) not in listening:
+                listening.append(m.group(1))
+    candidates = [port] + [p for p in listening if p != port]
     import ssl, urllib.error, urllib.request
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
-    t0 = time.time()
-    status, body = 0, ""
-    try:
-        with urllib.request.urlopen(("https" if tls else "http") + "://" + target + ":" + port + "/__rebecca_api/healthz", timeout=6, context=ctx) as r:
-            status, body = r.status, r.read(200).decode("utf-8", "replace")
-    except urllib.error.HTTPError as e:
-        status, body = e.code, e.read(200).decode("utf-8", "replace")
-    except Exception as e:
-        body = str(e)[:150]
-    out["panel_health"] = {"status": status, "ms": int((time.time() - t0) * 1000), "body": body.strip()[:150]}
-    cert = kv.get("UVICORN_SSL_CERTFILE")
+    health = {"status": 0, "ms": 0, "body": "", "port": port, "scheme": "https" if tls else "http",
+              "tried": [], "listening": listening, "active": active}
+    if active != "active":
+        health["status"] = -1  # the service is down; health_service reports that, not "not listening"
+    else:
+        found = False
+        for cand in candidates[:4]:
+            for scheme in (("https", "http") if tls else ("http", "https")):
+                t0 = time.time()
+                status, body = 0, ""
+                try:
+                    with urllib.request.urlopen(scheme + "://" + target + ":" + cand + "/__rebecca_api/healthz", timeout=6, context=ctx) as r:
+                        status, body = r.status, r.read(200).decode("utf-8", "replace")
+                except urllib.error.HTTPError as e:
+                    status, body = e.code, e.read(200).decode("utf-8", "replace")
+                except Exception as e:
+                    body = str(e)[:150]
+                health["tried"].append(scheme + "://" + target + ":" + cand)
+                if status:  # something answered; a refusal/handshake failure moves on to the next try
+                    health.update(status=status, ms=int((time.time() - t0) * 1000), body=body.strip()[:150], port=cand, scheme=scheme)
+                    found = True
+                    break
+                health["body"] = body
+            if found:
+                break
+    out["panel_health"] = health
+    cert = lookup("UVICORN_SSL_CERTFILE")
     if cert and cert.startswith("/"):
         end = sh("openssl x509 -enddate -noout -in '" + cert.replace("'", "'\\''") + "' 2>/dev/null").strip()
         if end.startswith("notAfter="):

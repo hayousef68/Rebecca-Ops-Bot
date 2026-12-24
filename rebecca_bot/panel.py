@@ -92,7 +92,9 @@ for path in cands:
         l = l.strip()
         if l and not l.startswith("#") and "=" in l:
             k, v = l.split("=", 1)
-            kv[k.strip()] = v.strip().strip(chr(34)).strip(chr(39))
+            k = k.strip()
+            k = k[7:].strip() if k.startswith("export ") else k
+            kv.setdefault(k, v.strip().strip(chr(34)).strip(chr(39)))
     url = kv.get("SQLALCHEMY_DATABASE_URL") or kv.get("DATABASE_URL")
     if not url:
         continue
@@ -118,7 +120,8 @@ for path in cands:
     try:
         for l in open(path).read().splitlines():
             l = l.strip()
-            if l.startswith("SQLALCHEMY_DATABASE_URL=") or l.startswith("DATABASE_URL="):
+            l = l[7:].strip() if l.startswith("export ") else l
+            if not url and (l.startswith("SQLALCHEMY_DATABASE_URL=") or l.startswith("DATABASE_URL=")):
                 url = l.split("=", 1)[1].strip().strip(chr(34)).strip(chr(39))
     except OSError:
         continue

@@ -150,6 +150,26 @@ class PanelHealthTests(unittest.TestCase):
         self.assertEqual(self._codes({"status": 0, "ms": 1, "body": "refused"}), ["panel_not_listening"])
         self.assertEqual(self._codes({"status": 503, "ms": 3, "body": "database is locked"}), ["panel_unhealthy"])
 
+    def test_stopped_service_is_not_reported_as_not_listening(self):
+        # the service check reports a stopped unit; a second alarm about the port would be noise
+        self.assertEqual(self._codes({"status": -1, "ms": 0, "body": "", "port": "2096", "scheme": "https"}), [])
+        self.assertIsNone(health.measure({"panel_health": {"status": -1, "ms": 0}}, "panel_not_listening", ""))
+
+    def test_alarm_names_what_was_tried_and_what_the_process_really_listens_on(self):
+        probe = {"panel_env": self.ENV, "panel_health": {
+            "status": 0, "ms": 1, "body": "refused", "port": "8000", "scheme": "http",
+            "tried": ["http://127.0.0.1:8000"], "listening": ["2096"]}}
+        detail = next(f for f in health.findings(probe) if f[1] == "panel_not_listening")[3]
+        self.assertIn("8000", detail)
+        self.assertIn("2096", detail)
+
+    def test_checked_port_is_shown_even_when_all_is_well(self):
+        from types import SimpleNamespace
+        from rebecca_bot import fullcheck
+        report = SimpleNamespace(host_probes={"asli": {"panel_health": {"status": 200, "ms": 12, "scheme": "https", "port": "2096"}}},
+                                 findings=[], active_nodes=[], net={})
+        self.assertIn("https://127.0.0.1:2096 ← HTTP 200 در 12ms", "\n".join(fullcheck.measurements(report)))
+
     def test_sqlite_file_problems(self):
         ok = {"status": 200, "ms": 5, "body": "ok"}
         self.assertEqual(self._codes(ok, {**self.ENV, "db_bytes": None}), ["panel_sqlite_missing"])

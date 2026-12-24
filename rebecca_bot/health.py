@@ -121,10 +121,13 @@ def findings(probe: dict[str, Any]) -> list[tuple[str, str, str, str, str]]:
             out.append(("critical", "health_service", f"سرویس {s['unit']} خراب یا متوقف است",
                         f"state={s['state']}", s["unit"]))
     ph, penv = probe.get("panel_health"), probe.get("panel_env") or {}
-    if ph is not None:
-        unit, where = penv.get("unit", ""), f"{'https' if penv.get('tls') else 'http'}://127.0.0.1:{penv.get('port', '8000')}"
+    if ph is not None and ph["status"] != -1:
+        unit = penv.get("unit", "")
+        where = f"{ph.get('scheme', 'http')}://127.0.0.1:{ph.get('port', penv.get('port', '8000'))}"
+        tried = "، ".join(ph.get("tried") or [])
         if ph["status"] == 0:
-            out.append(("critical", "panel_not_listening", f"پنل روی {where} پاسخ نمی‌دهد", ph.get("body", ""), unit))
+            out.append(("critical", "panel_not_listening", f"پنل روی هیچ‌کدام از پورت‌های بررسی‌شده پاسخ نمی‌دهد",
+                        f"{ph.get('body', '')} — بررسی‌شده: {tried}؛ پورت‌های واقعی پروسه: {ph.get('listening') or 'هیچ'}", unit))
         elif ph["status"] != 200:
             # /__rebecca_api/healthz pings the database itself, so its error text names the cause.
             out.append(("critical", "panel_unhealthy", f"سلامت‌سنج پنل خطا می‌دهد (HTTP {ph['status']})", ph.get("body", ""), unit))
@@ -174,7 +177,9 @@ def measure(probe: dict[str, Any], code: str, target: str) -> tuple[bool, str] |
         return None
     if code in ("panel_not_listening", "panel_unhealthy", "panel_slow"):
         ph = probe.get("panel_health")
-        return (ph["status"] == 200 and ph["ms"] <= 2000, f"HTTP {ph['status']} در {ph['ms']}ms") if ph else None
+        if not ph or ph["status"] == -1:
+            return None
+        return (ph["status"] == 200 and ph["ms"] <= 2000, f"HTTP {ph['status']} در {ph['ms']}ms")
     h = probe.get("health")
     if not h:
         return None
