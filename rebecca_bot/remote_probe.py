@@ -210,6 +210,12 @@ for envf in sorted(glob.glob("/opt/*/.env")):
             env["wal_bytes"] = os.path.getsize(path + "-wal")
         except OSError:
             env["wal_bytes"] = 0
+    if env["backend"] == "mysql":
+        # MySQL 8 enables binary logging by default; Rebecca's installer turns it off because it fills disks.
+        logs = []
+        for pat in ("/var/lib/mysql/binlog.[0-9]*", "/var/lib/mysql/*-bin.[0-9]*", "/var/lib/rebecca/mysql/binlog.[0-9]*", "/var/lib/rebecca/mysql/*-bin.[0-9]*"):
+            logs += glob.glob(pat)
+        env["binlog_mb"] = sum(os.path.getsize(x) for x in set(logs) if os.path.exists(x)) // (1024 * 1024)
     out["panel_env"] = env
     import ssl, urllib.error, urllib.request
     ctx = ssl.create_default_context()

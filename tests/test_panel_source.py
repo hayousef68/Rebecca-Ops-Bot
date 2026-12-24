@@ -208,5 +208,54 @@ class AgentIdentityTests(unittest.TestCase):
             self.assertFalse(is_agent_proc({"args": args, "exe": "/usr/bin/" + args.split()[0]}), args)
 
 
+class MySQLTests(unittest.TestCase):
+    def test_root_socket_denied_falls_back_to_the_panels_own_user_without_leaking_the_password(self):
+        d = tempfile.mkdtemp()
+        log = d + "/calls.log"
+        fake = d + "/mysql"
+        with open(fake, "w") as fh:
+            fh.write(f'''#!/bin/bash
+echo "ARGS: $* PWD_ENV: ${{MYSQL_PWD:+set}}" >> {log}
+cat >/dev/null
+case " $* " in *" -u "*) echo 1;; *) echo "ERROR 1045 (28000): Access denied for user 'root'@'localhost'" >&2; exit 1;; esac
+''')
+        os.chmod(fake, 0o755)
+        env = d + "/.env"
+        with open(env, "w") as fh:
+            fh.write('SQLALCHEMY_DATABASE_URL="mysql+pymysql://rebecca:p%40ssw0rd@127.0.0.1:3306/rebecca"\n')
+        cfg = {"panel": {"ssh": {"host": "x"}, "db_backend": "mysql", "env_file": env, "mysql_bin": fake,
+                         "database": "rebecca"}, "servers": {}}
+        panel = PanelDB(cfg, LocalSSH())
+        self.assertTrue(panel.ping())
+        calls = open(log).read()
+        self.assertIn("-u rebecca", calls)
+        self.assertIn("PWD_ENV: set", calls)
+        self.assertNotIn("ssw0rd", calls)  # never in argv
+
+    def test_unrelated_mysql_errors_are_not_retried_with_other_credentials(self):
+        d = tempfile.mkdtemp()
+        fake = d + "/mysql"
+        with open(fake, "w") as fh:
+            fh.write("#!/bin/bash\ncat >/dev/null\necho \"ERROR 1146: Table 'x' doesn't exist\" >&2\nexit 1\n")
+        os.chmod(fake, 0o755)
+        panel = PanelDB({"panel": {"ssh": {"host": "x"}, "db_backend": "mysql", "mysql_bin": fake, "database": "rebecca"},
+                         "servers": {}}, LocalSSH())
+        with self.assertRaises(Exception):
+            panel.query("SELECT 1")
+        self.assertFalse(panel._env_creds)
+
+    def test_connection_pressure_is_reported(self):
+        stats = PanelDB.parse_dbstats([["max_connections", "200"], ["Threads_connected", "196"], ["Max_used_connections", "200"]])
+        self.assertEqual([f[1] for f in health.dbstats_findings(stats)], ["db_connections_high"])
+        self.assertEqual(health.dbstats_findings({"max_connections": 200, "threads_connected": 20, "max_used_connections": 40}), [])
+        self.assertEqual([f[1] for f in health.dbstats_findings({"max_connections": 200, "threads_connected": 20, "max_used_connections": 200})],
+                         ["db_connections_exhausted"])
+
+    def test_huge_binlog_is_reported(self):
+        codes = [f[1] for f in health.findings({"panel_env": {"backend": "mysql", "binlog_mb": 5000}})]
+        self.assertEqual(codes, ["db_binlog_large"])
+        self.assertEqual(health.findings({"panel_env": {"backend": "mysql", "binlog_mb": 100}}), [])
+
+
 if __name__ == "__main__":
     unittest.main()

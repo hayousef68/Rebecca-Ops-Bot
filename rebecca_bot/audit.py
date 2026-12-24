@@ -566,6 +566,8 @@ def run_audit(
             fixable=bool(item.get("fixable")), fix_kind=item.get("fix_kind"),
             target=str(item.get("target") or ""),
         ))
+    for sev, code, title, detail, _target in health.dbstats_findings(snap.get("dbstats") or {}):
+        report.add(Finding(sev, code, title, detail, server="panel"))
     report.panel_diag = {
         "findings": len(extra),
         "config_targets": len(panel_checks.config_targets(snap, node_configs)),

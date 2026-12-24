@@ -35,6 +35,9 @@ HINTS: dict[str, str] = {
     "panel_usage_failed": "ثبت مصرف شکست خورده؛ اگر ادامه دارد دیتابیس و اتصال نودها را بررسی کنید.",
     "panel_cert_renewal": "تمدید گواهی پنل شکست خورده؛ دامنه و پورت 80 و certbot را بررسی کنید.",
     "go_panic": "برنامه Go کرش کرده؛ بخش اطراف stack trace را در journalctl بخوانید و آن را گزارش دهید.",
+    "db_connections_high": "پنل تا ۶۴ اتصال باز می‌کند؛ max_connections را در my.cnf بالا ببرید (نصب‌کننده ۲۰۰ می‌گذارد) و برنامه‌های دیگرِ متصل به دیتابیس را بررسی کنید.",
+    "db_connections_exhausted": "علت «Too many connections» در لاگ‌ها همین است؛ max_connections را بالا ببرید.",
+    "db_binlog_large": "binary log دیسک را پر می‌کند. نصب‌کنندهٔ Rebecca آن را خاموش می‌کند (skip-log-bin)؛ همان را در تنظیمات MySQL بگذارید و با PURGE BINARY LOGS فایل‌های قدیمی را پاک کنید.",
     "health_cert": "گواهی را تمدید کنید (certbot renew یا acme.sh) و سرویس را ری‌استارت کنید.",
     "node_not_connected": "سرویس rebecca-node و باز بودن پورت ایجنت از سمت پنل را بررسی کنید.",
     "node_xray_not_running": "لاگ ایجنت نود را ببینید و کانفیگ را با xray -test بسنجید.",
@@ -127,6 +130,9 @@ def findings(probe: dict[str, Any]) -> list[tuple[str, str, str, str, str]]:
             out.append(("critical", "panel_unhealthy", f"سلامت‌سنج پنل خطا می‌دهد (HTTP {ph['status']})", ph.get("body", ""), unit))
         elif ph["ms"] > 2000:
             out.append(("warn", "panel_slow", f"پاسخ پنل کند است ({ph['ms']}ms)", where, ""))
+    if (penv.get("binlog_mb") or 0) > 2048:
+        out.append(("warn", "db_binlog_large", f"binary logهای MySQL {penv['binlog_mb'] // 1024}GB فضا گرفته‌اند",
+                    "log_bin روشن است و فایل‌ها پاک نمی‌شوند", ""))
     if penv.get("backend") == "sqlite":
         if penv.get("db_bytes") is None:
             out.append(("critical", "panel_sqlite_missing", "فایل دیتابیس SQLite پنل پیدا نشد", penv.get("sqlite_path", ""), ""))
@@ -144,6 +150,21 @@ def findings(probe: dict[str, Any]) -> list[tuple[str, str, str, str, str]]:
             out.append(("critical" if days < 3 else "warn", "health_cert", title, c["path"], c["path"]))
     for c in h.get("bad_containers") or []:
         out.append(("critical", "health_docker", f"کانتینر {c['name']} سالم نیست", c["status"], c["name"]))
+    return out
+
+
+def dbstats_findings(stats: dict[str, int]) -> list[tuple[str, str, str, str, str]]:
+    """MySQL/MariaDB connection pressure. The panel's pool opens up to 64 connections."""
+    out: list[tuple[str, str, str, str, str]] = []
+    cap, used = stats.get("max_connections") or 0, stats.get("threads_connected") or 0
+    if cap:
+        pct = round(100 * used / cap)
+        if pct >= 80:
+            out.append(("critical" if pct >= 95 else "warn", "db_connections_high",
+                        f"اتصال‌های دیتابیس {pct}٪ پر است ({used} از {cap})", "", ""))
+        elif stats.get("max_used_connections", 0) >= cap:
+            out.append(("warn", "db_connections_exhausted", f"دیتابیس از زمان راه‌اندازی به سقف {cap} اتصال رسیده است",
+                        f"max_used={stats['max_used_connections']} aborted_connects={stats.get('aborted_connects', 0)}", ""))
     return out
 
 

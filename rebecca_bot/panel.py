@@ -105,6 +105,38 @@ for path in cands:
 print(json.dumps({"backend": "unknown"}))
 '''
 
+# MySQL with the panel's own credentials, for when the root socket login is not available
+# (root has a password, or the database is on another host). The password is read and used
+# on the panel host only: it travels in MYSQL_PWD, never in argv, output or back to the bot.
+_MYSQL_ENV_RUNNER = r'''
+import base64, glob, os, subprocess, sys
+from urllib.parse import unquote, urlparse
+sql = base64.b64decode(os.environ["OPSBOT_SQL"]).decode()
+cands = [c for c in [os.environ.get("OPSBOT_ENV", "")] if c] + ["/opt/rebecca/.env"] + sorted(glob.glob("/opt/*/.env"))
+url = ""
+for path in cands:
+    try:
+        for l in open(path).read().splitlines():
+            l = l.strip()
+            if l.startswith("SQLALCHEMY_DATABASE_URL=") or l.startswith("DATABASE_URL="):
+                url = l.split("=", 1)[1].strip().strip(chr(34)).strip(chr(39))
+    except OSError:
+        continue
+    if url:
+        break
+if not url.startswith("mysql") and not url.startswith("mariadb"):
+    sys.exit("no MySQL SQLALCHEMY_DATABASE_URL found in the panel .env")
+u = urlparse(url)
+env = dict(os.environ, MYSQL_PWD=unquote(u.password or ""))
+cmd = [os.environ.get("OPSBOT_MYSQL", "mysql"), "-N", "-B", "-h", u.hostname or "127.0.0.1", "-P", str(u.port or 3306),
+       "-u", unquote(u.username or ""), u.path.lstrip("/").split("?")[0]]
+p = subprocess.run(cmd, input=sql, env=env, capture_output=True, text=True)
+sys.stdout.write(p.stdout)
+sys.stderr.write(p.stderr.replace(env["MYSQL_PWD"], "***") if env["MYSQL_PWD"] else p.stderr)
+sys.exit(p.returncode)
+'''
+_SOCKET_DENIED = re.compile(r"Access denied|Can't connect to local|No such file or directory|Can't connect to MySQL server", re.I)
+
 _HOURS = re.compile(r"NOW\(\)\s*-\s*INTERVAL\s+(\d+)\s+(HOUR|MINUTE)", re.I)
 _CONVERT = re.compile(r"CONVERT\((FROM_BASE64\('[^']*'\))\s+USING\s+\w+\)", re.I)
 
@@ -140,6 +172,7 @@ class PanelDB:
         self._pcfg = cfg["panel"]
         self.backend: str | None = None  # "mysql" | "sqlite", detected lazily
         self.sqlite_path: str = str(self._pcfg.get("sqlite_path") or "")
+        self._env_creds = str(self._pcfg.get("db_auth") or "auto").lower() == "env"
 
     def detect_backend(self) -> str:
         """Ask the panel host which database the panel really uses (from its own .env)."""
@@ -176,11 +209,21 @@ class PanelDB:
                 raise PanelError(f"panel query failed: {(res.stderr or res.stdout).strip()[-500:]}")
             return res.stdout
         b64 = base64.b64encode(sql.encode("utf-8")).decode("ascii")
-        script = f"set -o pipefail\necho {b64} | base64 -d | {self.mysql_bin} -N -B {self.database}"
+        if not self._env_creds:
+            script = f"set -o pipefail\necho {b64} | base64 -d | {self.mysql_bin} -N -B {self.database}"
+            res = self.ssh.run(self.server, script, timeout=60)
+            if res.rc == 0:
+                return res.stdout
+            msg = (res.stderr or res.stdout).strip()
+            if str(self._pcfg.get("db_auth") or "auto").lower() == "socket" or not _SOCKET_DENIED.search(msg):
+                raise PanelError(f"panel query failed: {msg[:500]}")
+            self._env_creds = True  # root socket login is unavailable: use the panel's own DB user from now on
+        env = shlex.quote(str(self._pcfg.get("env_file") or ""))
+        script = (f"OPSBOT_SQL={b64} OPSBOT_ENV={env} OPSBOT_MYSQL={shlex.quote(self.mysql_bin)} "
+                  f"python3 -c {shlex.quote(_MYSQL_ENV_RUNNER)}")
         res = self.ssh.run(self.server, script, timeout=60)
         if res.rc != 0:
-            msg = (res.stderr or res.stdout).strip()
-            raise PanelError(f"panel query failed: {msg[:500]}")
+            raise PanelError(f"panel query failed: {(res.stderr or res.stdout).strip()[:500]}")
         return res.stdout
 
     def query(self, sql: str) -> list[list[str | None]]:
@@ -390,6 +433,14 @@ class PanelDB:
                 "WHERE status <> 'done' AND TRIM(COALESCE(last_error,'')) <> '' ORDER BY id DESC LIMIT 20;"
             )
 
+        parts.append("SELECT '===DBSTATS===';")
+        if self.backend != "sqlite":
+            parts.append(
+                "SELECT 'max_connections', @@max_connections;"
+                "SELECT 'log_bin', @@log_bin;"
+                "SHOW GLOBAL STATUS WHERE Variable_name IN ('Threads_connected','Max_used_connections','Aborted_connects');"
+            )
+
         parts.append("SELECT '===TRANSPORTS===';")
         if "node_control_transports" in schema:
             parts.append(
@@ -397,6 +448,14 @@ class PanelDB:
                 "LEFT(COALESCE(last_error,''),200) FROM node_control_transports ORDER BY node_id;"
             )
         return "\n".join(parts)
+
+    @staticmethod
+    def parse_dbstats(rows: list[list[str | None]]) -> dict[str, int]:
+        out: dict[str, int] = {}
+        for r in rows:
+            if len(r) >= 2 and r[0] and (r[1] or "").lstrip("-").isdigit():
+                out[str(r[0]).lower()] = int(r[1])
+        return out
 
     def _parse_sections(self, raw: str) -> dict[str, list[list[str | None]]]:
         sections: dict[str, list[list[str | None]]] = {}
@@ -560,6 +619,7 @@ class PanelDB:
             "services": services, "service_hosts": service_hosts, "actions": actions,
             "settings": settings, "outbound_subs": outbound_subs, "telegram": telegram,
             "webhooks": webhooks, "transports": transports,
+            "dbstats": self.parse_dbstats(sections.get("DBSTATS", [])),
             "schema": {
                 "tables": schema_tables,
                 "missing_required": missing_required,
