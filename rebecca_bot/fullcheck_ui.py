@@ -14,6 +14,20 @@ _RERUN = [InlineKeyboardButton("🔄 بررسی دوباره", callback_data="fc
 _ORPH = [InlineKeyboardButton("🧹 یتیم‌ها", callback_data="fc:orph")]
 
 
+MAX_BUTTONS = 8  # more rows than this is unreadable on a phone; the text above lists everything
+
+
+def _short(text: str, limit: int = 38) -> str:
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _footer(with_ignore: bool) -> list:
+    row = [InlineKeyboardButton("🔄 دوباره", callback_data="fc:run")]
+    if with_ignore:
+        row.append(InlineKeyboardButton("🙈 نادیده", callback_data="fc:ignmenu"))
+    return [*row, InlineKeyboardButton("🏠 منو", callback_data="menu:home")]
+
+
 def issue_rows(bot_data: dict, issues: list, numbers: bool = True) -> list:
     """One button per issue: direct fix when known, otherwise AI analysis."""
     rows = []
@@ -21,10 +35,10 @@ def issue_rows(bot_data: dict, issues: list, numbers: bool = True) -> list:
         bot_data.setdefault("fc_issues", {})[issue["key"]] = issue
         if issue["fix"]:
             bot_data.setdefault("fc_alert_fixes", {})[issue["key"]] = issue["fix"]
-            text, data = f"🔧 رفع {num}: {issue['fix']}", f"fc:ask:{issue['key']}"
+            text, data = f"🔧 {num}. {_short(issue['fix'])}", f"fc:ask:{issue['key']}"
         else:
-            text, data = f"🤖 تحلیل {num} با AI", f"fc:ai:{issue['key']}"
-        rows.append([InlineKeyboardButton(text[:60], callback_data=data)])
+            text, data = f"🤖 {num}. تحلیل با AI", f"fc:ai:{issue['key']}"
+        rows.append([InlineKeyboardButton(text, callback_data=data)])
     return rows
 
 
@@ -34,18 +48,18 @@ async def scan(message: Any, context: Any, cfg: dict[str, Any], ssh: Any, panel:
     if orphans:
         result = {**result, "issues": [i for i in result["issues"] if i["code"].startswith(fullcheck.ORPHAN_CODES)]}
     shown = result["issues"][:30]
-    rows = issue_rows(context.bot_data, shown)
+    all_rows = issue_rows(context.bot_data, shown)
+    rows = all_rows[:MAX_BUTTONS]
     fixes = {i["key"]: i["fix"] for i in shown if i["fix"]}
     context.user_data["fc_fixes"] = fixes
     context.user_data.pop("fc_pending", None)
     if len(fixes) > 1:
         rows.append([InlineKeyboardButton(f"🩹 رفع همه ({len(fixes)})", callback_data="fc:ask:all")])
-    if result["issues"]:
-        rows.append([InlineKeyboardButton("🙈 این وضعیت عمدی است؛ نادیده بگیر", callback_data="fc:ignmenu")])
     for chunk in formatting.split_text((fullcheck.format_orphans if orphans else fullcheck.format_result)(result)):
         await message.reply_text(chunk, parse_mode=ParseMode.HTML)
-    await message.reply_text("کدام را رسیدگی کنم؟" if rows else "ایرادی برای رسیدگی نیست.",
-                             reply_markup=InlineKeyboardMarkup([*rows, _RERUN, _HOME]))
+    more = f"\n({len(all_rows) - len(rows)} مورد دیگر فقط در متن بالا است)" if len(all_rows) > len(rows) else ""
+    await message.reply_text(("کدام را رسیدگی کنم؟" + more) if rows else "ایرادی برای رسیدگی نیست.",
+                             reply_markup=InlineKeyboardMarkup([*rows, _footer(bool(result["issues"]))]))
 
 
 async def handle(query: Any, context: Any, cfg: dict[str, Any], ssh: Any, panel: Any) -> None:
@@ -74,7 +88,7 @@ async def handle(query: Any, context: Any, cfg: dict[str, Any], ssh: Any, panel:
         known = {**context.bot_data.get("fc_alert_fixes", {}), **fixes}
         keys = list(fixes) if key == "all" else [k for k in known if k == key]
         if not keys:
-            await query.message.reply_text("این گزینه منقضی شده است.", reply_markup=InlineKeyboardMarkup([_RERUN]))
+            await query.message.reply_text("این گزینه منقضی شده است.", reply_markup=InlineKeyboardMarkup([[_RERUN[0]]]))
             return
         context.user_data["fc_pending"] = keys
         plan = "\n".join(f"• {formatting.esc(known[k])}" for k in keys)
@@ -92,7 +106,7 @@ async def handle(query: Any, context: Any, cfg: dict[str, Any], ssh: Any, panel:
         lines = await asyncio.to_thread(fullcheck.apply, cfg, ssh, panel, keys)
         for chunk in formatting.split_text(formatting.esc("\n".join(lines))):
             await query.message.reply_text(chunk, parse_mode=ParseMode.HTML)
-        await query.message.reply_text("تمام شد.", reply_markup=InlineKeyboardMarkup([_RERUN, _HOME]))
+        await query.message.reply_text("تمام شد.", reply_markup=InlineKeyboardMarkup([[_RERUN[0], _HOME[0]]]))
     else:
         context.user_data.pop("fc_pending", None)
         await query.message.reply_text("لغو شد.", reply_markup=InlineKeyboardMarkup([_HOME]))

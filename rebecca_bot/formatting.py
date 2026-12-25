@@ -17,7 +17,15 @@ def split_text(text: str, limit: int = 3900) -> list[str]:
         return [text]
     chunks: list[str] = []
     cur = ""
+    lines: list[str] = []
     for line in text.split("\n"):
+        while len(line) > limit:  # a single oversized line would be rejected by Telegram
+            cut = line.rfind(" ", 1, limit)
+            cut = cut if cut > 0 else limit
+            lines.append(line[:cut])
+            line = line[cut:].lstrip(" ")
+        lines.append(line)
+    for line in lines:
         if len(cur) + len(line) + 1 > limit:
             if cur:
                 chunks.append(cur)

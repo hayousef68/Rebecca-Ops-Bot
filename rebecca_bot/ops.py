@@ -12,9 +12,9 @@ from . import wireguard as wg
 from . import xray
 from .audit import AuditReport, run_audit
 from .config import audit_settings
-from .panel import PanelDB, PanelError
+from .panel import PanelDB
 from .remote_probe import probe_server
-from .ssh import SSHManager, SSHCommandError
+from .ssh import SSHManager
 
 
 class OpsError(RuntimeError):
@@ -92,6 +92,7 @@ def apply_wireguard_outbound(
         raise OpsError(info.get("error") or "node agent/xray not found on server")
 
     node_cfg = panel.node_config(int(node_id))
+    before = json.dumps(node_cfg, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     if port is not None:
         inbound_tags = wg.inbound_tags_for_port(node_cfg, int(port))
         if not inbound_tags:
@@ -109,13 +110,12 @@ def apply_wireguard_outbound(
         raise OpsError(f"xray config validation failed:\n{validation_output[-1200:]}")
 
     ts = dt.datetime.utcnow().strftime("%Y%m%d-%H%M%S")
-    payload = json.dumps(node_cfg, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     local_dir = _local_backup_dir(cfg)
     local_backup = local_dir / f"node{node_id}-{ts}.json"
-    local_backup.write_bytes(payload)
+    local_backup.write_bytes(before)  # the config being replaced, so it can be restored
     remote_backup = ""
     try:
-        remote_backup = _remote_backup(cfg, ssh, server, f"node{node_id}-{ts}.json", payload)
+        remote_backup = _remote_backup(cfg, ssh, server, f"node{node_id}-{ts}.json", before)
     except Exception:  # noqa: BLE001
         remote_backup = ""
 

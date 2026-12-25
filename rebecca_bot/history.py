@@ -23,8 +23,13 @@ def load(cfg: dict[str, Any]) -> list[dict[str, Any]]:
         return []
 
 
-def record(cfg: dict[str, Any], issues: list[dict[str, Any]], now: float | None = None) -> tuple[list[dict], list[dict]]:
-    """Update history from the current issues. Returns (newly opened, newly resolved)."""
+def record(cfg: dict[str, Any], issues: list[dict[str, Any]], now: float | None = None,
+           unseen: Any = None) -> tuple[list[dict], list[dict]]:
+    """Update history from the current issues. Returns (newly opened, newly resolved).
+
+    ``unseen(entry)`` says an entry could not be measured this round; it then stays open,
+    because "not seen" is only "fixed" when we were able to look.
+    """
     now = now or time.time()
     entries = load(cfg)
     current = {i["key"]: i for i in issues}
@@ -34,11 +39,13 @@ def record(cfg: dict[str, Any], issues: list[dict[str, Any]], now: float | None 
             if e["key"] in current:
                 e["last_seen"] = now
                 current.pop(e["key"])
+            elif unseen is not None and unseen(e):
+                continue
             else:
                 e["resolved"] = now
                 resolved.append(e)
     for key, i in current.items():
-        e = {"key": key, "title": i["title"], "severity": i["severity"], "server": i["server"],
+        e = {"key": key, "title": i["title"], "severity": i["severity"], "server": i["server"], "code": i.get("code", ""),
              "opened": now, "last_seen": now, "resolved": None}
         entries.append(e)
         opened.append(e)

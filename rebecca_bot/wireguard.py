@@ -33,7 +33,6 @@ def validate_wg_key(raw: str, field: str = "key") -> str:
 def _parse_sections(text: str) -> dict[str, list[dict[str, str]]]:
     sections: dict[str, list[dict[str, str]]] = {}
     current: dict[str, str] | None = None
-    current_name: str | None = None
     for raw_line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
         line = raw_line.strip().lstrip("\ufeff")
         if not line or line.startswith("#") or line.startswith(";"):
@@ -42,9 +41,7 @@ def _parse_sections(text: str) -> dict[str, list[dict[str, str]]]:
             name = line[1:-1].strip().lower()
             if name not in ("interface", "peer"):
                 current = None
-                current_name = None
                 continue
-            current_name = name
             current = {}
             sections.setdefault(name, []).append(current)
             continue

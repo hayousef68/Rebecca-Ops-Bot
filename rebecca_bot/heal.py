@@ -2,18 +2,15 @@ from __future__ import annotations
 
 import datetime as dt
 import json
-import re
-import time
+import shlex
 from pathlib import Path
 from typing import Any
 
 from . import fixer, ops
-from . import runtime as rt
 from . import wireguard as wg
 from . import xray
 from .audit import AuditReport
 from .config import audit_settings
-from .remote_probe import probe_server
 from .ssh import SSHManager
 
 
@@ -123,7 +120,8 @@ def _apply_node_config(cfg: dict[str, Any], ssh: SSHManager, panel: Any, report:
     if not ok:
         return False, [f"node {node_id}: config validation failed: {out[-400:]}"]
     ts = dt.datetime.utcnow().strftime("%Y%m%d-%H%M%S")
-    payload = json.dumps(new_cfg, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    # Back up what is stored now, not what is about to be written.
+    payload = json.dumps(panel.node_config(int(node_id)), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     local = _local_dir(cfg) / f"node{node_id}-{ts}.json"
     local.write_bytes(payload)
     try:
@@ -144,38 +142,34 @@ def rollback_node_config(cfg: dict[str, Any], ssh: SSHManager, panel: Any, repor
     info = report.runtime.get(int(node_id), {})
     server = info.get("server")
     xray_bin = info.get("xray_bin")
-    candidates: list[Path] = []
-    ldir = _local_dir(cfg)
-    if ldir.exists():
-        candidates += sorted(ldir.glob(f"node{node_id}-*.json"), reverse=True)
-    if server:
+    if not server or not xray_bin:
+        return False, [f"node {node_id}: server/xray binary not found"]
+    backups: list[tuple[str, str]] = []  # (name, content), local copies first
+    for p in sorted(_local_dir(cfg).glob(f"node{int(node_id)}-*.json"), reverse=True)[:10]:
         try:
-            remote_dir = audit_settings(cfg)["backup_dir"].rstrip("/")
-            raw = ssh.run_checked(server, f"ls -1t {remote_dir}/node{node_id}-*.json 2>/dev/null | head -10", timeout=20)
-            for line in raw.splitlines():
-                p = line.strip()
-                if p:
-                    try:
-                        txt = ssh.read_file(server, p)
-                        candidates.append(Path(p))
-                        # validate directly from remote content
-                        c = json.loads(txt)
-                        if xray_bin:
-                            ok, _ = xray.validate_config(ssh, server, xray_bin, c)
-                            if ok:
-                                return _apply_node_config(cfg, ssh, panel, report, node_id, c, f"rollback from {p}")
-                    except Exception:  # noqa: BLE001
-                        continue
-        except Exception:  # noqa: BLE001
-            pass
-    for p in candidates:
-        if not p.exists():
+            backups.append((p.name, p.read_text(encoding="utf-8")))
+        except OSError:
             continue
+    try:
+        remote_dir = audit_settings(cfg)["backup_dir"].rstrip("/")
+        raw = ssh.run(server, f"ls -1t {shlex.quote(remote_dir)}/node{int(node_id)}-*.json 2>/dev/null | head -10", timeout=20)
+        have = {name for name, _ in backups}
+        for line in raw.stdout.splitlines():
+            name = line.strip().rsplit("/", 1)[-1]
+            if name and name not in have:
+                backups.append((name, ssh.read_file(server, line.strip())))
+    except Exception:  # noqa: BLE001 - local copies may be enough
+        pass
+    backups.sort(key=lambda b: b[0], reverse=True)  # names carry the timestamp: newest first
+    for name, text in backups:
         try:
-            c = json.loads(p.read_text(encoding="utf-8"))
-        except Exception:  # noqa: BLE001
+            old = json.loads(text)
+        except ValueError:
             continue
-        return _apply_node_config(cfg, ssh, panel, report, node_id, c, f"rollback from {p.name}")
+        # The newest backup can be the broken config itself; keep looking for one Xray accepts.
+        ok, _ = xray.validate_config(ssh, server, xray_bin, old)
+        if ok:
+            return _apply_node_config(cfg, ssh, panel, report, node_id, old, f"rollback from {name}")
     return False, [f"node {node_id}: no valid backup found for rollback"]
 
 
@@ -191,8 +185,7 @@ def heal_all(cfg: dict[str, Any], ssh: SSHManager, panel: Any, report: AuditRepo
 
     # 2) Stuck operations and node gRPC errors
     need_restart_nodes: set[int] = set()
-    codes = {(f.code, f.node_id, f.server) for f in report.findings}
-    has_stuck = any(f.code in ("stuck_operation", "node_revision_mismatch", "log_handler_not_found") for f in report.findings)
+    has_stuck = any(f.code in ("stuck_operation", "node_revision_mismatch", "log_handler_not_found", "deleted_node_operation") for f in report.findings)
     if has_stuck:
         try:
             actions += fixer.fix_stuck_operations(cfg, ssh, panel, report)
@@ -203,7 +196,6 @@ def heal_all(cfg: dict[str, Any], ssh: SSHManager, panel: Any, report: AuditRepo
     for n in report.active_nodes:
         nid = int(n["id"])
         node_codes = {f.code for f in report.findings if f.node_id == nid}
-        log_codes = {f.code for f in report.findings if f.node_id == nid}
         if node_codes & {"log_invalid_wireguard_key", "log_runtime_apply_failed", "config_issue", "log_config_repair"}:
             try:
                 node_cfg = panel.node_config(nid)
@@ -230,6 +222,8 @@ def heal_all(cfg: dict[str, Any], ssh: SSHManager, panel: Any, report: AuditRepo
             need_restart_nodes.add(int(f.node_id))
     # Also if panel says xray not running
     for n in report.active_nodes:
+        if n.get("status") in ("disabled", "limited"):
+            continue  # switched off on purpose in the panel
         if n.get("xray_status") != "running" or n.get("status") != "connected":
             need_restart_nodes.add(int(n["id"]))
     for nid in sorted(need_restart_nodes):

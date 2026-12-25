@@ -16,7 +16,7 @@ from . import xray
 from .config import audit_settings, panel_server
 from .panel import PanelDB, PanelError
 from .remote_probe import probe_all, probe_server
-from .ssh import SSHManager, SSHCommandError
+from .ssh import SSHManager
 
 
 @dataclass
@@ -449,11 +449,8 @@ def run_audit(
             last_line = last_lines[-1] if last_lines else ""
             active_outage = False
             if last_line and ("still not answering" in last_line or "nothing is answering" in last_line):
-                try:
-                    parsed = dt.datetime.strptime(dt.datetime.utcnow().strftime("%Y ") + last_line[:15], "%Y %b %d %H:%M:%S")
-                    active_outage = (dt.datetime.utcnow() - parsed).total_seconds() <= 600
-                except Exception:  # noqa: BLE001
-                    active_outage = False
+                age = errs.line_age(last_line)  # the line carries its own UTC offset
+                active_outage = age is not None and age <= 600
             report.add(Finding("critical" if active_outage else "warn", "tunnel_not_answering",
                                f"تونل {alias}: رویداد پاسخ ندادن سمت خارج",
                                f"count={logs.get('still_not_answering')} last={last_line[:160]}",

@@ -18,6 +18,22 @@ def new_critical(seen: set[str], issues: list[dict[str, Any]]) -> tuple[list[dic
     return [i for k, i in current.items() if k not in seen], set(current)
 
 
+def unmeasured(issues: list[dict[str, Any]]) -> Any:
+    """Predicate for history.record: which open entries could not be looked at this round."""
+    codes = {i.get("code") for i in issues}
+    panel_down = "panel_unreachable" in codes
+    blind = {i.get("server") for i in issues if i.get("code") == "server_unreachable"}
+
+    def check(entry: dict[str, Any]) -> bool:
+        if entry.get("code") in ("server_unreachable", "servers_unreachable", "panel_unreachable"):
+            return False
+        server = entry.get("server")
+        return server in blind or "servers_unreachable" in codes or (
+            (panel_down or bool(blind)) and server in (None, "panel"))
+
+    return check
+
+
 def _check(cfg: dict[str, Any]) -> dict[str, Any]:
     ssh = ops.make_ssh(cfg)
     try:
@@ -45,7 +61,7 @@ async def loop(app: Any) -> None:
                     if new:
                         await _alert(app, cfg, new)
                     current = {k for k in current if k in confirmed or k in seen}
-                _, resolved = await asyncio.to_thread(history.record, cfg, result["issues"])
+                _, resolved = await asyncio.to_thread(history.record, cfg, result["issues"], None, unmeasured(result["issues"]))
                 for e in resolved:
                     if e["severity"] == "critical":
                         await _notify(app, cfg, f"✅ <b>برطرف شد:</b> {formatting.esc(e['title'])}\n"

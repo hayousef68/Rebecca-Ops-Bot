@@ -61,7 +61,7 @@ conn.isolation_level = None
 conn.execute("PRAGMA busy_timeout=30000")
 conn.create_function("TO_BASE64", 1, lambda v: None if v is None else base64.b64encode(v if isinstance(v, (bytes, bytearray)) else str(v).encode()).decode())
 conn.create_function("FROM_BASE64", 1, lambda v: None if v is None else base64.b64decode(v).decode("utf-8", "replace"))
-conn.create_function("LEFT", 2, lambda s, n: None if s is None else str(s)[:int(n)])
+conn.create_function("OPS_LEFT", 2, lambda s, n: None if s is None else str(s)[:int(n)])
 
 def fmt(v):
     if v is None:
@@ -77,70 +77,95 @@ for s in stmts:
             print("\t".join(fmt(v) for v in row))
 '''
 
-# Reads the panel's own .env and prints only what the bot needs (never the password).
-_DETECT_SCRIPT = r'''
-import glob, json, os, sys
-from urllib.parse import urlparse
-cands = [c for c in [os.environ.get("OPSBOT_ENV", "")] if c] + ["/opt/rebecca/.env"] + sorted(glob.glob("/opt/*/.env"))
-for path in cands:
-    try:
-        lines = open(path).read().splitlines()
-    except OSError:
-        continue
-    kv = {}
-    for l in lines:
-        l = l.strip()
-        if l and not l.startswith("#") and "=" in l:
-            k, v = l.split("=", 1)
-            k = k.strip()
-            k = k[7:].strip() if k.startswith("export ") else k
-            kv.setdefault(k, v.strip().strip(chr(34)).strip(chr(39)))
-    url = kv.get("SQLALCHEMY_DATABASE_URL") or kv.get("DATABASE_URL")
-    if not url:
-        continue
-    if url.startswith("sqlite"):
-        p = url.split("sqlite:///", 1)[1] if url.startswith("sqlite:///") else urlparse(url).path
-        print(json.dumps({"backend": "sqlite", "path": p, "env": path}))
-    else:
-        print(json.dumps({"backend": "mysql", "database": urlparse(url).path.lstrip("/").split("?")[0], "env": path}))
-    sys.exit(0)
-print(json.dumps({"backend": "unknown"}))
+# Finds the database URL exactly as the panel sees it: KEY="v" (installer) and KEY = "v"
+# (.env.example) are both valid, and the FIRST assignment wins: the panel reads its own .env
+# (the unit only sets REBECCA_ENV_FILE, there is no EnvironmentFile=).
+_ENV_READER = r'''
+import glob, os, re
+def read_url():
+    cands = [c for c in [os.environ.get("OPSBOT_ENV", "")] if c] + ["/opt/rebecca/.env"] + sorted(glob.glob("/opt/*/.env"))
+    for path in cands:
+        try:
+            lines = open(path, encoding="utf-8", errors="replace").read().splitlines()
+        except OSError:
+            continue
+        kv = {}
+        for l in lines:
+            m = re.match(r"\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$", l)
+            if not m:
+                continue
+            v = m.group(2)
+            q = re.match(r"([\"'])(.*?)\1", v)
+            kv.setdefault(m.group(1), q.group(2) if q else re.split(r"\s+#", v)[0].strip())
+        url = kv.get("SQLALCHEMY_DATABASE_URL") or kv.get("DATABASE_URL")
+        if url:
+            return url, path
+    return "", ""
 '''
 
-# MySQL with the panel's own credentials, for when the root socket login is not available
-# (root has a password, or the database is on another host). The password is read and used
-# on the panel host only: it travels in MYSQL_PWD, never in argv, output or back to the bot.
-_MYSQL_ENV_RUNNER = r'''
-import base64, glob, os, subprocess, sys
+# Prints only what the bot needs (never the password).
+_DETECT_SCRIPT = _ENV_READER + r'''
+import json
 from urllib.parse import unquote, urlparse
-sql = base64.b64decode(os.environ["OPSBOT_SQL"]).decode()
-cands = [c for c in [os.environ.get("OPSBOT_ENV", "")] if c] + ["/opt/rebecca/.env"] + sorted(glob.glob("/opt/*/.env"))
-url = ""
-for path in cands:
-    try:
-        for l in open(path).read().splitlines():
-            l = l.strip()
-            l = l[7:].strip() if l.startswith("export ") else l
-            if not url and (l.startswith("SQLALCHEMY_DATABASE_URL=") or l.startswith("DATABASE_URL=")):
-                url = l.split("=", 1)[1].strip().strip(chr(34)).strip(chr(39))
-    except OSError:
-        continue
-    if url:
-        break
-if not url.startswith("mysql") and not url.startswith("mariadb"):
+url, path = read_url()
+if not url:
+    print(json.dumps({"backend": "unknown"}))
+elif url.startswith("sqlite"):
+    p = url.split("sqlite:///", 1)[1] if url.startswith("sqlite:///") else urlparse(url).path
+    print(json.dumps({"backend": "sqlite", "path": p, "env": path}))
+else:
+    print(json.dumps({"backend": "mysql", "database": unquote(urlparse(url).path.lstrip("/")), "env": path}))
+'''
+
+# MySQL/MariaDB with the panel's own credentials, for when the root socket login is not
+# available (root has a password, the database runs in Docker or on another host). The
+# password is read and used on the panel host only: it travels in MYSQL_PWD, never in argv,
+# output or back to the bot.
+_MYSQL_ENV_RUNNER = _ENV_READER + r'''
+import base64, shlex, shutil, subprocess, sys
+from urllib.parse import unquote, urlparse
+sql = base64.b64decode(os.environ["OPSBOT_SQL"])
+url, _ = read_url()
+if not url.startswith(("mysql", "mariadb")):
     sys.exit("no MySQL SQLALCHEMY_DATABASE_URL found in the panel .env")
 u = urlparse(url)
-env = dict(os.environ, MYSQL_PWD=unquote(u.password or ""))
-cmd = [os.environ.get("OPSBOT_MYSQL", "mysql"), "-N", "-B", "-h", u.hostname or "127.0.0.1", "-P", str(u.port or 3306),
-       "-u", unquote(u.username or ""), u.path.lstrip("/").split("?")[0]]
-p = subprocess.run(cmd, input=sql, env=env, capture_output=True, text=True)
-sys.stdout.write(p.stdout)
-sys.stderr.write(p.stderr.replace(env["MYSQL_PWD"], "***") if env["MYSQL_PWD"] else p.stderr)
+pwd = unquote(u.password or "")
+env = dict(os.environ, MYSQL_PWD=pwd)
+# The panel always uses TCP, so "localhost" must not silently become the unix socket.
+args = ["-N", "-B", "--default-character-set=utf8mb4", "--protocol=TCP", "-h", u.hostname or "127.0.0.1",
+        "-P", str(u.port or 3306), "-u", unquote(u.username or ""), unquote(u.path.lstrip("/"))]
+base = shlex.split(os.environ.get("OPSBOT_MYSQL") or "mysql")
+client = next((c for c in (base, ["mysql"], ["mariadb"]) if c and shutil.which(c[0])), None)
+if client is None and shutil.which("docker"):
+    # Docker installs have no client on the host; the database container has one.
+    ps = subprocess.run(["docker", "ps", "--format", "{{.Names}}\t{{.Image}}"], capture_output=True, text=True).stdout
+    names = [l.split("\t")[0] for l in ps.splitlines() if re.search(r"(^|/)(mysql|mariadb)(:|@|$)", l.split("\t")[-1])]
+    names.sort(key=lambda n: "rebecca" not in n)
+    if names:
+        client = ["docker", "exec", "-i", "-e", "MYSQL_PWD", names[0], "sh", "-c",
+                  'c=$(command -v mysql || command -v mariadb) && exec "$c" "$@"', "sh"]
+if client is None:
+    sys.exit("no mysql/mariadb client found on the panel server; install default-mysql-client or mariadb-client")
+p = subprocess.run(client + args, input=sql, env=env, capture_output=True)
+err = p.stderr.decode("utf-8", "replace")
+sys.stdout.buffer.write(p.stdout)
+sys.stderr.write(err.replace(pwd, "***") if pwd else err)
 sys.exit(p.returncode)
 '''
-_SOCKET_DENIED = re.compile(r"Access denied|Can't connect to local|No such file or directory|Can't connect to MySQL server", re.I)
+# Only failures from before the first statement runs, so nothing is ever executed twice.
+_SOCKET_DENIED = re.compile(r"ERROR (1045|1044|1698|2002|2003)\b|Access denied for user|Can't connect to|No such file or directory|command not found|no mysql client", re.I)
 
-_HOURS = re.compile(r"NOW\(\)\s*-\s*INTERVAL\s+(\d+)\s+(HOUR|MINUTE)", re.I)
+_ESC = re.compile(r"\\(.)", re.S)
+_ESC_MAP = {"n": "\n", "t": "\t", "r": "\r", "0": "\0"}
+
+
+def _unescape(col: str) -> str | None:
+    """Undo the escaping of `mysql -B` (newline, tab, NUL and backslash)."""
+    if col == "NULL":
+        return None
+    return _ESC.sub(lambda m: _ESC_MAP.get(m.group(1), m.group(1)), col) if "\\" in col else col
+
+_HOURS = re.compile(r"(?:NOW|UTC_TIMESTAMP)\(\)\s*-\s*INTERVAL\s+(\d+)\s+(HOUR|MINUTE)", re.I)
 _CONVERT = re.compile(r"CONVERT\((FROM_BASE64\('[^']*'\))\s+USING\s+\w+\)", re.I)
 
 
@@ -148,6 +173,9 @@ def to_sqlite(sql: str) -> str:
     """The few MySQL-only constructs the bot uses, in SQLite form."""
     sql = _HOURS.sub(lambda m: f"datetime('now','-{m.group(1)} {m.group(2).lower()}s')", sql)
     sql = _CONVERT.sub(r"\1", sql)
+    sql = re.sub(r"\b(?:NOW|UTC_TIMESTAMP)\(\)", "datetime('now')", sql, flags=re.I)
+    # LEFT is a join keyword in SQLite: older builds reject LEFT(x,n) even when a function has that name.
+    sql = re.sub(r"\bLEFT\(", "OPS_LEFT(", sql, flags=re.I)
     return re.sub(r"START\s+TRANSACTION", "BEGIN IMMEDIATE", sql, flags=re.I)
 
 
@@ -170,7 +198,6 @@ class PanelDB:
         self.server = panel_server(cfg)
         self.mysql_bin = cfg["panel"].get("mysql_bin", "mysql")
         self.database = cfg["panel"].get("database", "rebecca")
-        self._cfg_cache: dict[int, dict[str, Any]] = {}
         self._schema: dict[str, set[str]] | None = None
         self._pcfg = cfg["panel"]
         self.backend: str | None = None  # "mysql" | "sqlite", detected lazily
@@ -213,7 +240,11 @@ class PanelDB:
             return res.stdout
         b64 = base64.b64encode(sql.encode("utf-8")).decode("ascii")
         if not self._env_creds:
-            script = f"set -o pipefail\necho {b64} | base64 -d | {self.mysql_bin} -N -B {self.database}"
+            # Newer MariaDB packages ship only the "mariadb" command.
+            script = (f"set -o pipefail\nc={shlex.quote(self.mysql_bin)}\n"
+                      "command -v ${c%% *} >/dev/null 2>&1 || c=mariadb\n"
+                      "command -v ${c%% *} >/dev/null 2>&1 || { echo 'no mysql client' >&2; exit 127; }\n"
+                      f"echo {b64} | base64 -d | $c -N -B --default-character-set=utf8mb4 {shlex.quote(self.database)}")
             res = self.ssh.run(self.server, script, timeout=60)
             if res.rc == 0:
                 return res.stdout
@@ -232,11 +263,11 @@ class PanelDB:
     def query(self, sql: str) -> list[list[str | None]]:
         raw = self._run_sql(sql)
         rows: list[list[str | None]] = []
-        for line in raw.splitlines():
+        for line in raw.split("\n"):
             if line == "":
                 continue
             cols = line.split("\t")
-            rows.append([None if c == "NULL" else c for c in cols])
+            rows.append([_unescape(c) for c in cols])
         return rows
 
     def scalar(self, sql: str) -> str | None:
@@ -377,7 +408,7 @@ class PanelDB:
             parts.append(
                 "SELECT id,action_type,resource_type,resource_key,LEFT(COALESCE(summary,''),160),"
                 "actor_username,created_at FROM recent_actions "
-                "WHERE created_at >= NOW() - INTERVAL 24 HOUR ORDER BY id DESC LIMIT 60;"
+                "WHERE created_at >= UTC_TIMESTAMP() - INTERVAL 24 HOUR ORDER BY id DESC LIMIT 60;"
             )
 
         parts.append("SELECT '===SETTINGS===';")
@@ -425,7 +456,8 @@ class PanelDB:
                 + self._expr(gcols, "logs_chat_id", "0")
                 + ","
                 + self._expr(gcols, "admin_chat_ids", "'[]'")
-                + ",LEFT(COALESCE(last_error,''),240),LEFT(COALESCE(backup_last_error,''),240)"
+                + ",LEFT(COALESCE(" + ("last_error" if "last_error" in gcols else "''") + ",''),240)"
+                + ",LEFT(COALESCE(" + ("backup_last_error" if "backup_last_error" in gcols else "''") + ",''),240)"
                 + " FROM telegram_settings ORDER BY id LIMIT 5;"
             )
 
@@ -463,14 +495,14 @@ class PanelDB:
     def _parse_sections(self, raw: str) -> dict[str, list[list[str | None]]]:
         sections: dict[str, list[list[str | None]]] = {}
         current: str | None = None
-        for line in raw.splitlines():
+        for line in raw.split("\n"):
             if line.startswith("===") and line.endswith("==="):
                 current = line.strip("=")
                 sections[current] = []
                 continue
             if current is None or line == "":
                 continue
-            sections[current].append([None if c == "NULL" else c for c in line.split("\t")])
+            sections[current].append([_unescape(c) for c in line.split("\t")])
         return sections
 
     def _parse_snapshot(self, sections: dict[str, list[list[str | None]]], schema_tables: list[str], missing_required: list[str], missing_core: list[str]) -> dict[str, Any]:
@@ -497,7 +529,6 @@ class PanelDB:
         for r in sections.get("MASTER_CFG", []):
             master_config = _decode_b64_json(r[0] if r else None)
             break
-        self._cfg_cache.update(custom_configs)
 
         # Effective config per non-deleted node, exactly like the panel's NodeRawConfig:
         # custom mode uses nodes.xray_config, everything else uses the master xray_config.
@@ -644,7 +675,7 @@ SELECT id,tag,uplink,downlink,usage_coefficient FROM inbounds ORDER BY id;
 SELECT '===HOSTS===';
 SELECT id,remark,address,port,inbound_tag,is_disabled,security,alpn FROM hosts ORDER BY id;
 SELECT '===ACTIONS===';
-SELECT id,action_type,resource_type,resource_key,LEFT(COALESCE(summary,''),160),actor_username,created_at FROM recent_actions WHERE created_at >= NOW() - INTERVAL 24 HOUR ORDER BY id DESC LIMIT 60;
+SELECT id,action_type,resource_type,resource_key,LEFT(COALESCE(summary,''),160),actor_username,created_at FROM recent_actions WHERE created_at >= UTC_TIMESTAMP() - INTERVAL 24 HOUR ORDER BY id DESC LIMIT 60;
 SELECT '===SETTINGS===';
 SELECT phpmyadmin_enabled,phpmyadmin_port,phpmyadmin_path,COALESCE(phpmyadmin_public_url,''),COALESCE(phpmyadmin_login_mode,'') FROM settings LIMIT 1;
 """
@@ -712,10 +743,12 @@ SELECT phpmyadmin_enabled,phpmyadmin_port,phpmyadmin_path,COALESCE(phpmyadmin_pu
         return _decode_b64_json(b64)
 
     def node_config(self, node_id: int) -> dict[str, Any]:
-        """Effective config of a node: custom config, otherwise the master xray_config."""
+        """Effective config of a node: custom config, otherwise the master xray_config.
+
+        Always read from the database: callers edit this and write it back, so a cached copy
+        would silently undo whatever was changed in the panel since the last read.
+        """
         nid = int(node_id)
-        if nid in self._cfg_cache:
-            return copy.deepcopy(self._cfg_cache[nid])
         rows = self.query(
             f"SELECT LOWER(COALESCE(xray_config_mode,'default')), "
             f"COALESCE(REPLACE(REPLACE(TO_BASE64(xray_config),CHAR(10),''),CHAR(13),''),'') "
@@ -727,8 +760,7 @@ SELECT phpmyadmin_enabled,phpmyadmin_port,phpmyadmin_path,COALESCE(phpmyadmin_pu
             cfg = self._master_config()
         if cfg is None:
             raise PanelError(f"node {nid} has no xray_config and master config is empty")
-        self._cfg_cache[nid] = cfg
-        return copy.deepcopy(cfg)
+        return cfg
 
     def update_node_config(self, node_id: int, cfg: dict[str, Any]) -> int:
         payload = json.dumps(cfg, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -750,7 +782,6 @@ SELECT phpmyadmin_enabled,phpmyadmin_port,phpmyadmin_path,COALESCE(phpmyadmin_pu
         rows = self.query(sql)
         if not rows or not rows[-1]:
             raise PanelError(f"failed to update node {node_id}")
-        self._cfg_cache.pop(int(node_id), None)
         return int(rows[-1][0] or 0)
 
     # ---- inbounds / hosts / services ------------------------------------
@@ -833,7 +864,7 @@ SELECT phpmyadmin_enabled,phpmyadmin_port,phpmyadmin_path,COALESCE(phpmyadmin_pu
             "LEFT(REPLACE(REPLACE(COALESCE(last_error,''),CHAR(10),' '),CHAR(13),' '),240),"
             "created_at,updated_at FROM node_operations "
             f"WHERE ({cond}) AND status IN ('pending','retrying','running') "
-            f"AND updated_at <= NOW() - INTERVAL {int(older_minutes)} MINUTE ORDER BY id"
+            f"AND updated_at <= UTC_TIMESTAMP() - INTERVAL {int(older_minutes)} MINUTE ORDER BY id"
         )
         out = []
         for r in self.query(sql):
@@ -878,14 +909,14 @@ SELECT phpmyadmin_enabled,phpmyadmin_port,phpmyadmin_path,COALESCE(phpmyadmin_pu
 
     def mark_operation_done(self, op_id: int) -> None:
         self.query(
-            f"UPDATE node_operations SET status='done',attempts=0,last_error=NULL,updated_at=NOW() WHERE id={int(op_id)}"
+            f"UPDATE node_operations SET status='done',attempts=0,last_error=NULL,updated_at=UTC_TIMESTAMP() WHERE id={int(op_id)}"
         )
 
     def recent_actions(self, hours: int = 24, limit: int = 40) -> list[dict[str, Any]]:
         sql = (
             "SELECT id,action_type,resource_type,resource_key,LEFT(COALESCE(summary,''),160),"
             "actor_username,created_at FROM recent_actions "
-            f"WHERE created_at >= NOW() - INTERVAL {int(hours)} HOUR ORDER BY id DESC LIMIT {int(limit)}"
+            f"WHERE created_at >= UTC_TIMESTAMP() - INTERVAL {int(hours)} HOUR ORDER BY id DESC LIMIT {int(limit)}"
         )
         return [
             {

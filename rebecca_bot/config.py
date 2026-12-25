@@ -13,7 +13,7 @@ class ConfigError(RuntimeError):
     pass
 
 
-_ALIAS_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+_ALIAS_RE = re.compile(r"^[A-Za-z0-9_-]{1,20}$")
 _PLACEHOLDER_HOSTS = {"", "203.0.113.10", "203.0.113.11", "203.0.113.12", "203.0.113.13", "203.0.113.14"}
 _PLACEHOLDER_SECRETS = {"", "CHANGE_ME", "PUT_YOUR_BOT_TOKEN_HERE", "PUT_YOUR_API_KEY_HERE"}
 
@@ -153,7 +153,7 @@ def _normalize_and_validate(cfg: dict[str, Any]) -> None:
 def validate_alias(alias: str) -> str:
     clean = (alias or "").strip()
     if not _ALIAS_RE.match(clean):
-        raise ConfigError("نام کوتاه سرور باید فقط شامل حروف انگلیسی، عدد، _ یا - باشد (حداکثر ۳۲ کاراکتر).")
+        raise ConfigError("نام کوتاه سرور باید فقط شامل حروف انگلیسی، عدد، _ یا - باشد (حداکثر ۲۰ کاراکتر).")
     return clean
 
 

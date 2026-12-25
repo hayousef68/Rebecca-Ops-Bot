@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import json
 import shlex
+import uuid
 from typing import Any
 
 from .ssh import SSHManager, SSHCommandError
@@ -93,7 +94,7 @@ def parse_lso(text: str) -> list[str]:
 def validate_config(ssh: SSHManager, server: dict[str, Any], xray_bin: str, cfg: dict[str, Any]) -> tuple[bool, str]:
     if not xray_bin:
         return False, "xray binary path is unknown"
-    remote_path = "/tmp/opsbot-validate-config.json"
+    remote_path = f"/tmp/opsbot-validate-{uuid.uuid4().hex}.json"
     payload = json.dumps(cfg, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     try:
         ssh.write_file(server, remote_path, payload, mode="600")

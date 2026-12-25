@@ -20,6 +20,12 @@ Commands:
   follow            Follow live logs (Ctrl+C to exit)
   config            Edit config.json
   audit             Run full audit via CLI
+  check             Full check, with a fix key per issue
+  server ALIAS      Deep diagnosis of one server (or: panel)
+  panel             Deep diagnosis of the panel and database
+  port N            Trace one port end to end
+  net               Ping and packet loss between servers
+  report [--out F]  Write every diagnosis to one text file
   errors            Show recent log errors via CLI
   phpmyadmin        Check embedded phpMyAdmin health via CLI
   heal              Auto-fix known issues via CLI
@@ -44,6 +50,10 @@ case "$cmd" in
   follow) journalctl -u "$SERVICE" -f ;;
   config) "${EDITOR:-nano}" "$INSTALL_DIR/config.json" ;;
   audit) cd "$INSTALL_DIR" && ./.venv/bin/python -m rebecca_bot.cli audit "$@" ;;
+  check|server|panel|port|net) cd "$INSTALL_DIR" && ./.venv/bin/python -m rebecca_bot.cli "$cmd" "$@" ;;
+  report)
+    [ $# -gt 0 ] || set -- --out "$PWD/rebecca-report.txt"
+    cd "$INSTALL_DIR" && ./.venv/bin/python -m rebecca_bot.cli report "$@" ;;
   errors) cd "$INSTALL_DIR" && ./.venv/bin/python -m rebecca_bot.cli errors "$@" ;;
   phpmyadmin) cd "$INSTALL_DIR" && ./.venv/bin/python -m rebecca_bot.cli phpmyadmin "$@" ;;
   heal) cd "$INSTALL_DIR" && ./.venv/bin/python -m rebecca_bot.cli heal "$@" ;;

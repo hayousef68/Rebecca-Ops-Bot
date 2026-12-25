@@ -129,7 +129,7 @@ since_epoch = int(time.time() - LOOKBACK_MINUTES * 60)
 for u in units:
     if "backpack" not in u:
         continue
-    logs = sh(f"journalctl -u {u} --since '@{since_epoch}' --no-pager 2>/dev/null", timeout=25)
+    logs = sh(f"journalctl -u {u} --since '@{since_epoch}' -o short-iso --no-pager 2>/dev/null", timeout=25)
     lines = []
     for l in logs.splitlines():
         if any(k in l for k in (
@@ -189,7 +189,7 @@ def parse_env(path):
             k = k.strip()
             if k.startswith("export "):
                 k = k[7:].strip()
-            if k and k not in kv:
+            if k and k not in kv:  # the panel reads its own .env: the FIRST assignment wins
                 kv[k] = v.strip().strip('"').strip("'")
     except Exception:
         return None

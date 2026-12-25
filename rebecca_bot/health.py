@@ -126,7 +126,7 @@ def findings(probe: dict[str, Any]) -> list[tuple[str, str, str, str, str]]:
         where = f"{ph.get('scheme', 'http')}://127.0.0.1:{ph.get('port', penv.get('port', '8000'))}"
         tried = "، ".join(ph.get("tried") or [])
         if ph["status"] == 0:
-            out.append(("critical", "panel_not_listening", f"پنل روی هیچ‌کدام از پورت‌های بررسی‌شده پاسخ نمی‌دهد",
+            out.append(("critical", "panel_not_listening", "پنل روی هیچ‌کدام از پورت‌های بررسی‌شده پاسخ نمی‌دهد",
                         f"{ph.get('body', '')} — بررسی‌شده: {tried}؛ پورت‌های واقعی پروسه: {ph.get('listening') or 'هیچ'}", unit))
         elif ph["status"] != 200:
             # /__rebecca_api/healthz pings the database itself, so its error text names the cause.

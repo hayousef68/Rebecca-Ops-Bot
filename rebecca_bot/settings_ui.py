@@ -113,15 +113,19 @@ def render_settings_home(cfg: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup
         "بخش مورد نظر را انتخاب کنید:"
     )
     kb = InlineKeyboardMarkup([
-        [InlineKeyboardButton("🏛 تنظیمات پنل (اتصال، رمز و دیتابیس)", callback_data="cfg:panel")],
-        [InlineKeyboardButton("🖥 مدیریت سرورها (خارج و ایران / تانل)", callback_data="cfg:servers")],
-        [InlineKeyboardButton("🤖 تنظیمات چت‌بات هوش مصنوعی (AI)", callback_data="cfg:ai")],
         [
-            InlineKeyboardButton("👥 ادمین‌ها", callback_data="cfg:admins"),
-            InlineKeyboardButton("⚙️ تنظیمات پیشرفته", callback_data="cfg:adv"),
+            InlineKeyboardButton("🏛 پنل و دیتابیس", callback_data="cfg:panel"),
+            InlineKeyboardButton("🖥 سرورها و تانل", callback_data="cfg:servers"),
         ],
-        [InlineKeyboardButton("🔑 تغییر توکن ربات", callback_data="cfg:token")],
-        [InlineKeyboardButton("🏠 بازگشت به منوی اصلی", callback_data="menu:home")],
+        [
+            InlineKeyboardButton("🤖 هوش مصنوعی", callback_data="cfg:ai"),
+            InlineKeyboardButton("👥 ادمین‌ها", callback_data="cfg:admins"),
+        ],
+        [
+            InlineKeyboardButton("⚙️ پیشرفته", callback_data="cfg:adv"),
+            InlineKeyboardButton("🔑 توکن ربات", callback_data="cfg:token"),
+        ],
+        [InlineKeyboardButton("🏠 منوی اصلی", callback_data="menu:home")],
     ])
     return text, kb
 

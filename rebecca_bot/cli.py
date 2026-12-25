@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 from . import fullcheck
-from . import fixer, formatting, heal, ops, phpmyadmin, wireguard
+from . import deepdiag, fixer, formatting, heal, ops, phpmyadmin, wireguard
 from .config import audit_settings, load_config
 
 
@@ -27,6 +27,14 @@ def main(argv: list[str] | None = None) -> int:
 
     p_check = sub.add_parser("check", help="full check; --fix KEY applies one fix")
     p_check.add_argument("--fix", action="append", metavar="KEY")
+    p_srv = sub.add_parser("server", help="deep diagnosis of one server")
+    p_srv.add_argument("server_alias", help="alias from config.json, or panel")
+    sub.add_parser("panel", help="deep diagnosis of the panel and its database")
+    p_port = sub.add_parser("port", help="trace one port from the panel to the node and tunnel")
+    p_port.add_argument("port", type=int)
+    sub.add_parser("net", help="ping and packet loss between servers")
+    p_rep = sub.add_parser("report", help="write every diagnosis to one text file")
+    p_rep.add_argument("--out", default="rebecca-report.txt")
     sub.add_parser("fix-safe", help="apply safe automatic fixes")
     p_err = sub.add_parser("errors", help="show recent panel/xray/tunnel errors from logs")
     p_err.add_argument("--json", action="store_true")
@@ -43,6 +51,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_val = sub.add_parser("validate-note", help="parse and validate a WireGuard note")
     p_val.add_argument("--file", required=True)
+    p_val.add_argument("--tag", default=None)
 
     args = parser.parse_args(argv)
     cfg = load_config(args.config)
@@ -58,6 +67,24 @@ def main(argv: list[str] | None = None) -> int:
             for i in result["issues"]:
                 if i["fix"]:
                     print(f"--fix {i['key']}  {i['fix']}")
+        return 0
+
+    if args.cmd == "server":
+        print(deepdiag._plain(deepdiag.format_server(deepdiag.server_deep(cfg, ssh, args.server_alias))))
+        return 0
+    if args.cmd == "panel":
+        print(deepdiag._plain(deepdiag.format_panel(deepdiag.panel_deep(cfg, ssh, panel))))
+        return 0
+    if args.cmd == "port":
+        trace = deepdiag.trace_port(cfg, ssh, panel, args.port)
+        print(deepdiag._plain(deepdiag.format_trace(trace)))
+        return 0 if trace["ok"] else 1
+    if args.cmd == "net":
+        print(deepdiag._plain(deepdiag.format_net(deepdiag.net_matrix(cfg, ssh))))
+        return 0
+    if args.cmd == "report":
+        Path(args.out).write_text(deepdiag.build_report(cfg, ssh, panel), encoding="utf-8")
+        print(args.out)
         return 0
 
     if args.cmd == "validate-note":

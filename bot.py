@@ -19,7 +19,7 @@ from telegram.ext import (
     filters,
 )
 
-from rebecca_bot import fullcheck, fullcheck_ui, history, monitor
+from rebecca_bot import deepdiag_ui, fullcheck, fullcheck_ui, history, menus, monitor
 from rebecca_bot import runtime as rt
 from rebecca_bot import ai_agent, fixer, formatting, heal, ops, phpmyadmin, settings_ui, wireguard
 from rebecca_bot.config import ai_settings, audit_settings, is_ai_configured, is_panel_configured, load_config
@@ -92,6 +92,14 @@ async def _send_chunks(message, text: str, **kwargs):
         await message.reply_text(chunk, parse_mode=ParseMode.HTML, disable_web_page_preview=True, **extra)
 
 
+async def _edit_long(note, message, text: str, reply_markup=None) -> None:
+    """Replace the "please wait" note with the result, however long it is."""
+    chunks = formatting.split_text(text)
+    for idx, chunk in enumerate(chunks):
+        send = note.edit_text if idx == 0 else message.reply_text
+        await send(chunk, parse_mode=ParseMode.HTML, reply_markup=reply_markup if idx == len(chunks) - 1 else None)
+
+
 async def _ensure_panel_ready(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
     cfg = context.application.bot_data["cfg"]
     if is_panel_configured(cfg):
@@ -124,50 +132,13 @@ def _render_main_menu(cfg: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
 
     ai_status = f"✅ فعال ({formatting.esc(ai_settings(cfg)['model'])})" if is_ai_configured(cfg) else "⚠️ تنظیم نشده"
     text = (
-        "🤖 <b>ربات مدیریت سرور، تانل و پنل Rebecca</b>\n\n"
-        f"🏛 <b>پنل:</b> {panel_status}\n"
-        f"🖥 <b>سرورها:</b> {len(servers)} عدد ({n_foreign} خارج 🌍 | {n_iran} ایران 🇮🇷)\n"
-        f"💬 <b>دستیار هوشمند AI:</b> {ai_status}\n\n"
-        "🔐 <i>قبل از هر تغییر، لیست دقیق تغییرات نمایش داده می‌شود و فقط پس از تأیید شما اجرا خواهد شد.</i>\n\n"
-        "یکی از گزینه‌های زیر را انتخاب کنید:"
+        "🤖 <b>مدیریت Rebecca</b>\n\n"
+        f"🏛 پنل: {panel_status}\n"
+        f"🖥 سرورها: {len(servers)} ({n_foreign} خارج 🌍 · {n_iran} ایران 🇮🇷)\n"
+        f"💬 دستیار AI: {ai_status}\n\n"
+        "🔐 <i>هر تغییر قبل از اجرا نمایش داده می‌شود و فقط با تأیید شما انجام می‌شود.</i>"
     )
-    kb = InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("🧭 بررسی صفر تا صد و رفع", callback_data="fc:run"),
-            InlineKeyboardButton("🧹 یتیم‌ها", callback_data="fc:orph"),
-        ],
-        [
-            InlineKeyboardButton("📜 تاریخچه ایرادها", callback_data="menu:history"),
-            InlineKeyboardButton("🙈 نادیده‌ها", callback_data="menu:ignored"),
-        ],
-        [
-            InlineKeyboardButton("💬 دستیار هوشمند (چت و عیب‌یابی AI)", callback_data="menu:ai"),
-        ],
-        [
-            InlineKeyboardButton("🔍 بررسی کامل (Audit)", callback_data="menu:audit"),
-            InlineKeyboardButton("📊 وضعیت سریع", callback_data="menu:status"),
-        ],
-        [
-            InlineKeyboardButton("🚨 خطاهای لاگ", callback_data="menu:errors"),
-            InlineKeyboardButton("🩹 رفع خودکار (Heal)", callback_data="menu:heal"),
-        ],
-        [
-            InlineKeyboardButton("🖥 نودها", callback_data="menu:nodes"),
-            InlineKeyboardButton("🔌 پورت‌ها", callback_data="menu:ports"),
-            InlineKeyboardButton("📥 اینباندها", callback_data="menu:inbounds"),
-        ],
-        [
-            InlineKeyboardButton("📤 اوتباند نودها", callback_data="menu:outbounds"),
-            InlineKeyboardButton("🗄 phpMyAdmin", callback_data="menu:phpmyadmin"),
-        ],
-        [
-            InlineKeyboardButton("🔧 منوی رفع مشکل", callback_data="menu:fix"),
-            InlineKeyboardButton("🌐 افزودن WireGuard", callback_data="menu:wg"),
-        ],
-        [
-            InlineKeyboardButton("⚙️ تنظیمات پنل و سرورها", callback_data="cfg:menu"),
-        ],
-    ])
+    kb = menus.main_kb()
     return text, kb
 
 
@@ -314,7 +285,7 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
     for alias, data in report.matrix.get("iran", {}).items():
         lines.append(f"• تونل {alias} → {data.get('pair')}: {len(data.get('listening', []))} پورت فعال")
-    await msg.edit_text("\n".join(lines), parse_mode=ParseMode.HTML, reply_markup=_home_kb())
+    await _edit_long(msg, update.effective_message, "\n".join(lines), _home_kb())
 
 
 @restricted
@@ -391,6 +362,68 @@ async def cmd_paneldiag(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 @restricted
+async def cmd_server(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await _ensure_panel_ready(update, context):
+        return
+    cfg = context.application.bot_data["cfg"]
+    alias = (context.args or [""])[0]
+    if alias == "panel" or alias in cfg.get("servers", {}):
+        await deepdiag_ui.server(update.effective_message, cfg, _ctx(cfg)[0], alias)
+    else:
+        await deepdiag_ui.pick_server(update.effective_message, cfg)
+
+
+@restricted
+async def cmd_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if await _ensure_panel_ready(update, context):
+        cfg = context.application.bot_data["cfg"]
+        await deepdiag_ui.panel_screen(update.effective_message, cfg, *_ctx(cfg))
+
+
+@restricted
+async def cmd_port(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await _ensure_panel_ready(update, context):
+        return
+    cfg = context.application.bot_data["cfg"]
+    ssh, panel = _ctx(cfg)
+    arg = (context.args or [""])[0]
+    if arg.isdecimal() and 1 <= int(arg) <= 65535:
+        await deepdiag_ui.port_screen(update.effective_message, cfg, ssh, panel, int(arg))
+    else:
+        await deepdiag_ui.pick_port(update.effective_message, panel)
+
+
+@restricted
+async def cmd_net(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if await _ensure_panel_ready(update, context):
+        cfg = context.application.bot_data["cfg"]
+        await deepdiag_ui.net(update.effective_message, cfg, _ctx(cfg)[0])
+
+
+@restricted
+async def cmd_logs(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await _ensure_panel_ready(update, context):
+        return
+    cfg = context.application.bot_data["cfg"]
+    args = context.args or []
+    if len(args) < 2 or not (args[0] == "panel" or args[0] in cfg.get("servers", {})):
+        known = "، ".join(["panel", *cfg.get("servers", {})])
+        await update.effective_message.reply_text(
+            "📜 نمونه: <code>/logs panel rebecca 100</code>\n"
+            f"سرورها: <code>{formatting.esc(known)}</code>", parse_mode=ParseMode.HTML)
+        return
+    count = int(args[2]) if len(args) > 2 and args[2].isdecimal() else 60
+    await deepdiag_ui.logs(update.effective_message, cfg, _ctx(cfg)[0], args[0], args[1], count)
+
+
+@restricted
+async def cmd_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if await _ensure_panel_ready(update, context):
+        cfg = context.application.bot_data["cfg"]
+        await deepdiag_ui.report(update.effective_message, cfg, *_ctx(cfg))
+
+
+@restricted
 async def cmd_errors(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await _ensure_panel_ready(update, context):
         return
@@ -446,7 +479,7 @@ async def cmd_nodes(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = await update.effective_message.reply_text("⏳ در حال دریافت لیست نودها...")
     report = await _run_report(context, check_runtime=False)
     context.application.bot_data.setdefault("reports", {})[update.effective_chat.id] = report
-    await msg.edit_text(formatting.format_nodes(report.nodes, report.runtime), parse_mode=ParseMode.HTML, reply_markup=_home_kb())
+    await _edit_long(msg, update.effective_message, formatting.format_nodes(report.nodes, report.runtime), _home_kb())
 
 
 @restricted
@@ -456,11 +489,8 @@ async def cmd_ports(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = await update.effective_message.reply_text("⏳ در حال بررسی پورت‌ها...")
     report = await _run_report(context, check_runtime=False)
     cfg = context.application.bot_data["cfg"]
-    await msg.edit_text(
-        formatting.format_ports(report.matrix, audit_settings(cfg)["ignored_forward_ports"]),
-        parse_mode=ParseMode.HTML,
-        reply_markup=_home_kb(),
-    )
+    await _edit_long(msg, update.effective_message,
+                     formatting.format_ports(report.matrix, audit_settings(cfg)["ignored_forward_ports"]), _home_kb())
 
 
 @restricted
@@ -473,9 +503,9 @@ async def cmd_inbounds(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         inbounds, hosts = await asyncio.to_thread(lambda: (panel.inbounds(), panel.hosts()))
     except Exception as exc:  # noqa: BLE001
-        await msg.edit_text(f"❌ خطا: {formatting.esc(str(exc))}", reply_markup=_home_kb())
+        await msg.edit_text(f"❌ خطا: {formatting.esc(str(exc))[:800]}", parse_mode=ParseMode.HTML, reply_markup=_home_kb())
         return
-    await msg.edit_text(formatting.format_inbounds(inbounds, hosts), parse_mode=ParseMode.HTML, reply_markup=_home_kb())
+    await _edit_long(msg, update.effective_message, formatting.format_inbounds(inbounds, hosts), _home_kb())
 
 
 @restricted
@@ -535,17 +565,8 @@ async def cmd_outbounds(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_fix(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await _ensure_panel_ready(update, context):
         return
-    kb = InlineKeyboardMarkup([
-        [InlineKeyboardButton("🩹 رفع کامل خطاهای شناسایی‌شده (heal)", callback_data="heal:ask")],
-        [InlineKeyboardButton("🔧 همه موارد ایمن", callback_data="fix:ask:safe")],
-        [InlineKeyboardButton("🧹 سرویس‌های یتیم / Xray اضافه", callback_data="fix:ask:orphans")],
-        [InlineKeyboardButton("⏳ عملیات گیرکرده نودها", callback_data="fix:ask:stuck")],
-        [InlineKeyboardButton("🔢 حذف پورت تکراری از کانفیگ تونل", callback_data="fix:ask:dedupe")],
-        [InlineKeyboardButton("🏠 منوی اصلی", callback_data="menu:home")],
-    ])
-    await update.effective_message.reply_text(
-        "کدام رفع مشکل اجرا شود؟ قبل از اجرا لیست دقیق تغییرات نشان داده می‌شود.", reply_markup=kb
-    )
+    text, kb = menus.render("fix")
+    await update.effective_message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
 
 
 async def _run_fix(update: Update, context: ContextTypes.DEFAULT_TYPE, kind: str):
@@ -572,7 +593,10 @@ async def _run_fix(update: Update, context: ContextTypes.DEFAULT_TYPE, kind: str
 @restricted
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
+    try:
+        await query.answer()
+    except BadRequest:
+        pass  # pressed while a long check was running: the press expired, the action is still wanted
     data = query.data or ""
     cfg = context.application.bot_data["cfg"]
 
@@ -587,6 +611,20 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
         except BadRequest:
             await query.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        return
+
+    if data.startswith("m:") and data[2:] in menus.SUBMENUS:
+        if await _ensure_panel_ready(update, context):
+            text, kb = menus.render(data[2:])
+            try:
+                await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+            except BadRequest:
+                await query.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        return
+
+    if data.startswith("dd:"):
+        if await _ensure_panel_ready(update, context):
+            await deepdiag_ui.handle(query, cfg, *_ctx(cfg))
         return
 
     if data.startswith("fc:ai:"):
@@ -1140,6 +1178,10 @@ async def wg_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     return ConversationHandler.END
 
 
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    log.error("unhandled error: %s", context.error, exc_info=context.error)
+
+
 async def _post_init(app: Application) -> None:
     app.bot_data["monitor_task"] = asyncio.create_task(monitor.loop(app))
     try:
@@ -1150,6 +1192,12 @@ async def _post_init(app: Application) -> None:
             BotCommand("check", "بررسی صفر تا صد و رفع ایراد"),
             BotCommand("orphans", "یتیم‌ها: نود، Xray، سرویس و هاست‌های اشتباه"),
             BotCommand("paneldiag", "عیب‌یابی طبق کد پنل: کانفیگ Xray، دیتابیس، عملیات و اعلان‌ها"),
+            BotCommand("server", "عیب‌یابی عمیق یک سرور"),
+            BotCommand("panel", "عیب‌یابی عمیق خود پنل و دیتابیس"),
+            BotCommand("port", "ردیابی یک پورت از پنل تا نود و تانل"),
+            BotCommand("net", "پینگ و افت بسته بین سرورها"),
+            BotCommand("logs", "لاگ یک سرویس: /logs panel rebecca 100"),
+            BotCommand("report", "گزارش کامل عیب‌یابی در یک فایل"),
             BotCommand("history", "تاریخچهٔ ایرادها و مدت هرکدام"),
             BotCommand("audit", "بررسی کامل پنل، نودها، تانل و Xray"),
             BotCommand("status", "خلاصه سریع وضعیت"),
@@ -1189,6 +1237,12 @@ def main() -> None:
     app.add_handler(CommandHandler("history", cmd_history))
     app.add_handler(CommandHandler("orphans", cmd_orphans))
     app.add_handler(CommandHandler("paneldiag", cmd_paneldiag))
+    app.add_handler(CommandHandler("server", cmd_server))
+    app.add_handler(CommandHandler("panel", cmd_panel))
+    app.add_handler(CommandHandler("port", cmd_port))
+    app.add_handler(CommandHandler("net", cmd_net))
+    app.add_handler(CommandHandler("logs", cmd_logs))
+    app.add_handler(CommandHandler("report", cmd_report))
     app.add_handler(CommandHandler("ignored", cmd_ignored))
     app.add_handler(CommandHandler("heal", cmd_heal))
     app.add_handler(CommandHandler("nodes", cmd_nodes))
@@ -1218,6 +1272,7 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_settings_text))
 
+    app.add_error_handler(on_error)
     log.info("Rebecca Ops Bot started")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 

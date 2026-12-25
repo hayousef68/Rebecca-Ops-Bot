@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-import base64
 import datetime as dt
-import re
+import shlex
 import time
 from typing import Any
 
 from . import runtime as rt
-from .audit import AuditReport, _ports_from_l3
+from .audit import AuditReport
 from .config import audit_settings
 from .panel import PanelDB
 from .remote_probe import probe_server
@@ -44,7 +43,7 @@ def fix_orphan_services(cfg: dict[str, Any], ssh: SSHManager, report: AuditRepor
             continue
         server = dict(cfg["servers"][o["server_alias"]])
         server["alias"] = o["server_alias"]
-        res = ssh.run(server, f"systemctl stop {unit}; systemctl disable {unit} 2>&1; sleep 0.5; systemctl is-active {unit} || true", timeout=45)
+        res = ssh.run(server, "U={u}; systemctl stop \"$U\"; systemctl disable \"$U\" 2>&1; sleep 0.5; systemctl is-active \"$U\" || true".format(u=shlex.quote(unit)), timeout=45)
         state = res.stdout.strip().splitlines()[-1] if res.stdout.strip() else "unknown"
         stopped_units.add(unit)
         messages.append(f"STOPPED+DISABLED {unit} on {o['server_alias']} (was pid={o['pid']} ports={o['ports']}); now={state}")
@@ -134,25 +133,29 @@ set -e
 mkdir -p /root/backups
 cp -a __CFG_PATH__ __BACKUP__
 python3 - <<'PY'
-import re, tomllib
+import json, re, tomllib
 p = __CFG_PATH_LIT__
 s = open(p, encoding='utf-8').read()
-m = re.search(r'ports\s*=\s*\[([^\]]*)\]', s)
+ports = tomllib.loads(s).get('l3', {}).get('ports')
+if not isinstance(ports, list) or not ports:
+    raise SystemExit('l3.ports not found; nothing changed')
+m = re.search(r'(?m)^[ \t]*ports\s*=\s*\[([^\]]*)\]', s)
 if not m:
     raise SystemExit('ports line not found')
-ports = re.findall(r'"([^"]+)"', m.group(1))
 seen = []
 for x in ports:
     if x not in seen:
         seen.append(x)
-new = 'ports        = [' + ', '.join('"%s"' % x for x in seen) + ']'
+new = 'ports        = [' + ', '.join(json.dumps(x) for x in seen) + ']'
 s2 = s[:m.start()] + new + s[m.end():]
+c = tomllib.loads(s2)
+if c.get('l3', {}).get('ports') != seen:
+    raise SystemExit('unexpected config layout; nothing changed')
 open(p, 'w', encoding='utf-8').write(s2)
-c = tomllib.loads(open(p, encoding='utf-8').read())
 print('PORTS=' + ','.join(str(x) for x in c.get('l3', {}).get('ports', [])))
 PY
 """
-    script = script.replace("__CFG_PATH_LIT__", repr(cfg_path)).replace("__CFG_PATH__", cfg_path).replace("__BACKUP__", backup)
+    script = script.replace("__CFG_PATH_LIT__", repr(cfg_path)).replace("__CFG_PATH__", shlex.quote(cfg_path)).replace("__BACKUP__", shlex.quote(backup))
     res = ssh.run(srv, script, timeout=30)
     if res.rc != 0:
         return [f"ERROR dedupe {server_alias}: {(res.stderr or res.stdout).strip()[:300]}"]

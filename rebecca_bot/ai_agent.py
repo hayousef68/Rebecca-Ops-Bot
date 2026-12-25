@@ -11,7 +11,7 @@ from typing import Any
 import httpx
 
 from .health import hint_for
-from . import fullcheck, safecmd
+from . import deepdiag, fullcheck, safecmd
 from . import fixer, formatting, heal, ops, phpmyadmin
 from .config import ai_settings, audit_settings, is_ai_configured, is_panel_configured, panel_server
 
@@ -141,6 +141,21 @@ def _tool_specs(allow_ssh_exec: bool) -> list[dict[str, Any]]:
             "name": "full_check",
             "description": "بررسی صفر تا صد پنل و سرورها. هر ایراد قابل رفع یک key دارد.",
             "parameters": {"type": "object", "properties": {}},
+        },
+        {
+            "name": "deep_server",
+            "description": "اندازه‌گیری عمیق یک سرور: CPU steal، iowait، رم، دیسک، ارسال دوبارهٔ TCP، ساعت، DNS و ری‌استارت سرویس‌ها.",
+            "parameters": {"type": "object", "properties": {"server_alias": {"type": "string", "description": "نام کوتاه سرور یا panel"}}, "required": ["server_alias"]},
+        },
+        {
+            "name": "trace_port",
+            "description": "ردیابی یک پورت از کانفیگ پنل تا نود و تانل و گفتن اولین نقطهٔ قطعی. برای «چرا پورت X وصل نمی‌شود».",
+            "parameters": {"type": "object", "properties": {"port": {"type": "integer"}}, "required": ["port"]},
+        },
+        {
+            "name": "deep_panel",
+            "description": "سلامت خود پنل: سرعت پاسخ، دیتابیس، صف عملیات و خطاهای اخیر.",
+            "parameters": {"type": "object", "properties": {}, "required": []},
         },
         {
             "name": "propose_fix_issue",
@@ -376,6 +391,17 @@ def _execute_tool(
         return _truncate(safecmd.redact(f"rc={res.rc}\n{res.stdout}\n{res.stderr}".strip()))
 
     # ---- Action proposals (require user confirmation) ----
+    if name in ("deep_server", "trace_port", "deep_panel"):
+        if not is_panel_configured(cfg):
+            return "ERROR: پنل Rebecca هنوز در تنظیمات متصل نشده است."
+        if name == "deep_server":
+            text = deepdiag.format_server(deepdiag.server_deep(cfg, ssh, str(args.get("server_alias") or "panel")))
+        elif name == "trace_port":
+            text = deepdiag.format_trace(deepdiag.trace_port(cfg, ssh, panel, int(args["port"])))
+        else:
+            text = deepdiag.format_panel(deepdiag.panel_deep(cfg, ssh, panel))
+        return _truncate(safecmd.redact(text))
+
     if name == "full_check":
         issues = fullcheck.run(cfg, ssh, panel)["issues"]
         return _truncate(json.dumps({"total": len(issues), "issues": [
